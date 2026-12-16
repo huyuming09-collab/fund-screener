@@ -340,6 +340,36 @@ class TestOptionImpliedVol:
         assert list(out.index.strftime("%Y%m%d")) == ["20261210", "20261211"]
         assert list(out.values) == [14.0, 15.0]
 
+    def test_prefers_official_history_over_qvix(self, monkeypatch):
+        import pandas as pd
+        import akshare as ak
+        from fundscorer import market as MK
+        official = pd.Series([12.0, 13.0],
+                             index=pd.to_datetime(["2026-12-10", "2026-12-11"]))
+        calls = []
+
+        def fake_load(key, hours):
+            calls.append((key, hours))
+            if key == "ivix" and hours == 24:
+                return None
+            if key == "atm_iv_hist":
+                return official
+            return None
+
+        def fail_qvix():
+            raise AssertionError("官方历史存在时不应再抓 QVIX")
+
+        monkeypatch.setattr(MK.D, "_load_cache", fake_load)
+        monkeypatch.setattr(MK.D, "_save_cache",
+                            lambda key, val: calls.append(("save", key)))
+        monkeypatch.setattr(MK, "_fetch_ivix_official",
+                            lambda start, end: pd.Series(dtype=float))
+        monkeypatch.setattr(ak, "index_option_50etf_qvix", fail_qvix)
+        out = MK._fetch_ivix()
+        assert abs(out.iloc[-1] - 13.0) < 1e-9
+        assert ("save", "ivix") in calls
+        assert ("save", "atm_iv_hist") in calls
+
 
 class TestMarketMarginSupplement:
     """2026-12-16：两融历史源停更，用交易所官方接口补齐最新交易日。"""

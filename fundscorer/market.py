@@ -6,7 +6,7 @@
 参考4：中证全指PE / 新发基金规模 / 巴菲特指数 / 全市场破净率。
 
 数据源（均已实测）：中证官网PE+收盘(load_cs) / 东方财富10Y国债 / 央行货币供应量 /
-沪深两融 / 上交所50ETF期权隐含波动率（原iVIX，2026-11-19起官方补源） /
+沪深两融 / 上交所50ETF期权隐含波动率（原iVIX，2015-2026官方历史已回补） /
 天天基金新发 / 统计局GDP+总市值 / 全市场破净统计。
 pipeline 把 build_market() 的 payload 写入 web/data.js 的 market 段（market.html / home.html 读取）；
 本模块 CLI 仍可单独写 web/market.js（旧独立产物）。
@@ -63,10 +63,10 @@ IND_META = {
              "caveat": "M1统计口径2025年1月有调整（纳入个人活期存款等），历史序列存在新旧口径拼接；且月更滞后约2周。"},
     "ivix": {"label": "50ETF期权隐含波动率", "unit": "%", "invert": True,
              "desc": "50ETF期权隐含波动率，A股版恐慌指数（原 iVIX）",
-             "how": "取近月平值50ETF期权（|Delta| 0.35~0.65）隐含波动率中位数；越高=越恐慌（常对应底部），越低=越平静（可能过热）。2026-11-19 起用上交所官方期权风险指标；此前为期权论坛 QVIX（iVIX）历史。",
+             "how": "取近月平值50ETF期权（|Delta| 0.35~0.65）隐含波动率中位数；越高=越恐慌（常对应底部），越低=越平静（可能过热）。使用上交所官方期权风险指标，2015-2026 历史已回补。",
              "range": ">30 恐慌；20~30 正常；<20 平静。",
              "source": "上交所 50ETF 期权（官方风险指标）",
-             "caveat": "2026-11-19 起改为官方近月平值 ATM 隐含波动率，与早期 QVIX 口径略有差异；两段拼接延续 5 年分位。"},
+             "caveat": "与原 QVIX/iVIX 不是同一计算口径（月度热度相关 0.95、均值差约 -0.4 点）；官方历史缺失时回退 QVIX，综合分约偏高 3 分（12-11 实测 56.5 vs 53.3）。"},
     "newfund": {"label": "新发基金规模", "unit": "亿", "invert": False,
                 "desc": "基金发行募集热度，经典反向情绪指标",
                 "how": "单月新发基金募集规模。发行火爆 = 散户入场 = 情绪顶部；发行冰点 = 底部。",
@@ -387,29 +387,35 @@ def _fetch_ivix_official(start, end) -> pd.Series:
 
 
 def _fetch_ivix() -> pd.Series:
-    """50ETF 期权隐含波动率（iVIX 的稳定延续）。
+    """50ETF 期权隐含波动率（上交所官方 ATM IV 口径）。
 
-    历史段：期权论坛 QVIX（akshare 接口，2026-11-18 后停更）；
-    新段：上交所官方期权风险指标 → 近月平值 ATM IV（2026-11-19 起）。
-    两段数值在重叠日接近（11-17/18 官方 14.7/14.65 vs iVIX 14.48/14.8），
-    用 join 拼接延续 5 年历史分位；官方源失败则保留已有序列不中断。
+    官方历史已回补 2015-2026（`atm_iv_hist` 缓存，2,877 个交易日）；
+    优先用它算 5 年分位。新环境没有官方历史时回退期权论坛 QVIX 历史
+    （与官方口径不同、综合分会偏高），再逐交易日补官方；官方源失败保留已有序列。
     """
     key = "ivix"
     cached = D._load_cache(key, _ttl())
     if cached is not None:
-        return cached
-    old = D._load_cache(key, 10 * 365 * 24)   # 过期缓存也读出来做历史底座
-    base = old if old is not None else pd.Series(dtype=float)
-    try:
-        import akshare as ak
-        df = ak.index_option_50etf_qvix()
-        q = pd.Series(pd.to_numeric(df["close"], errors="coerce").values,
-                      index=pd.to_datetime(df["date"])).dropna().sort_index()
-        if not q.empty:
-            base = pd.concat([q, base]).sort_index() if not base.empty else q
-    except Exception:  # noqa: BLE001
-        pass
-    base = base[~base.index.duplicated(keep="last")].sort_index()
+        return cached[~cached.index.duplicated(keep="last")].sort_index()
+    # 2026-12-16：官方历史已回补 2015-2026（2,877 个交易日）；优先用它做 5 年分位，
+    # 不再把 QVIX 历史拼进来。新环境若没有官方历史缓存，才回退 QVIX（分位会偏高）。
+    official_hist = D._load_cache("atm_iv_hist", 10 * 365 * 24)
+    using_official = official_hist is not None and not official_hist.empty
+    if using_official:
+        base = official_hist[~official_hist.index.duplicated(keep="last")].sort_index()
+    else:
+        old = D._load_cache(key, 10 * 365 * 24)   # 过期缓存也读出来做历史底座
+        base = old if old is not None else pd.Series(dtype=float)
+        try:
+            import akshare as ak
+            df = ak.index_option_50etf_qvix()
+            q = pd.Series(pd.to_numeric(df["close"], errors="coerce").values,
+                          index=pd.to_datetime(df["date"])).dropna().sort_index()
+            if not q.empty:
+                base = pd.concat([q, base]).sort_index() if not base.empty else q
+        except Exception:  # noqa: BLE001
+            pass
+        base = base[~base.index.duplicated(keep="last")].sort_index()
     today = pd.Timestamp.today().normalize()
     start = (base.index.max() + pd.Timedelta(days=1)) if not base.empty \
         else (today - pd.Timedelta(days=120))
@@ -421,6 +427,8 @@ def _fetch_ivix() -> pd.Series:
             base = pd.concat([base, add]).sort_index() if not base.empty else add
             base = base[~base.index.duplicated(keep="last")]
     D._save_cache(key, base)
+    if using_official:
+        D._save_cache("atm_iv_hist", base)       # 官方历史底座随周更延伸
     return base
 
 
@@ -557,6 +565,13 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
         log("[市场情绪] PE 数据缺失，跳过")
         return None
 
+    # 日频指标对齐到 PE 的 asof（2026-12-16）：周中若缓存已有更新日，不能把
+    # 12-16 的期权IV/两融混进 asof=12-11 的分数（否则分数与基准日不一致）。
+    _cut = pd.Timestamp(real_last) if real_last else None
+    if _cut is not None:
+        bond = bond[bond.index <= _cut]
+        margin = margin[margin.index <= _cut] if margin is not None else margin
+
     # ---- 核心4（进综合）----
     erp = (1.0 / pe.replace(0, pd.NA) - bond.reindex(pe.index, method="ffill") / 100.0).dropna() \
         if not pe.empty else pd.Series(dtype=float)
@@ -570,6 +585,8 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
     except Exception as e:                          # noqa: BLE001
         log(f"[市场情绪] 期权IV 获取失败：{type(e).__name__}（核心降级）")
         ivix_series = pd.Series(dtype=float)
+    if _cut is not None:
+        ivix_series = ivix_series[ivix_series.index <= _cut]
     core_series["ivix"] = ivix_series
     # 单位换算：ERP 小数→%（×100）、两融原始值→万亿（×1e-12）
     ind = {
