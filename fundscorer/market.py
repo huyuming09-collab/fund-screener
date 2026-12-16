@@ -8,7 +8,8 @@
 数据源（均已实测）：中证官网PE+收盘(load_cs) / 东方财富10Y国债 / 央行货币供应量 /
 沪深两融 / 上交所50ETF期权隐含波动率（原iVIX，2026-11-19起官方补源） /
 天天基金新发 / 统计局GDP+总市值 / 全市场破净统计。
-输出 web/market.js（window.MARKET_DATA），供 market.html / home.html 渲染。
+pipeline 把 build_market() 的 payload 写入 web/data.js 的 market 段（market.html / home.html 读取）；
+本模块 CLI 仍可单独写 web/market.js（旧独立产物）。
 """
 from __future__ import annotations
 
@@ -539,7 +540,7 @@ def _ind(key: str, series: pd.Series, unit_scale: float = 1.0, window: int = 5) 
 
 
 def build_market(log=print, refresh: bool = True) -> dict | None:
-    """组装 market.js：8 指标（含序列）+ 综合温度 + 牛熊对照回测。任何异常降级。
+    """组装 market payload：8 指标（含序列）+ 综合温度 + 牛熊对照回测。任何异常降级。
 
     refresh=False（--skip-refresh 场）：所有抓取只用现有缓存（含过期），不联网。"""
     _REFRESH[0] = refresh
@@ -716,7 +717,7 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
 
 
 def write_market(payload: dict | None) -> bool:
-    """写 web/market.js（window.MARKET_DATA）。"""
+    """写 web/market.js（旧独立产物；当前页面读 data.js 的 market 段）。"""
     if not payload:
         return False
     js = "window.MARKET_DATA = " + json.dumps(payload, ensure_ascii=False) + ";\n"
