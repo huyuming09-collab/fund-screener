@@ -265,9 +265,52 @@ def _fetch_m1m2() -> pd.DataFrame:
     return out
 
 
+def _append_margin_official(s: pd.Series) -> pd.Series:
+    """用交易所官方接口补齐两融停更后的日期（2026-12-16 发现金十/东财源停在 11-05）。
+
+    SSE 汇总接口可按区间取；SZSE 汇总接口只支持按日取，故逐交易日请求。
+    SSE 汇总的「融资融券余额」单位为元，SZSE 为亿元（×1e8），统一为元（与历史 macro 序列同单位）。
+    任何异常都回退原序列，绝不让市场段因补充源失败而中断。
+    """
+    try:
+        import akshare as ak
+        if s is None or s.empty:
+            return s
+        start = (s.index.max() + pd.Timedelta(days=1)).strftime("%Y%m%d")
+        end = pd.Timestamp.today().strftime("%Y%m%d")
+        if start > end:
+            return s
+        sh = ak.stock_margin_sse(start_date=start, end_date=end)
+        if sh is None or sh.empty:
+            return s
+        sh = sh.copy()
+        sh["dt"] = pd.to_datetime(sh["信用交易日期"], errors="coerce")
+        sh = sh.dropna(subset=["dt"]).drop_duplicates("dt").set_index("dt")
+        sh_bal = pd.to_numeric(sh["融资融券余额"], errors="coerce").dropna()
+        sz_bal = {}
+        for dt in sh_bal.index:
+            try:
+                sz = ak.stock_margin_szse(date=dt.strftime("%Y%m%d"))
+                if sz is None or sz.empty:
+                    continue
+                sz_bal[dt] = float(sz["融资融券余额"].iloc[0]) * 1e8
+            except Exception:  # noqa: BLE001
+                continue
+        add = (sh_bal + pd.Series(sz_bal, dtype=float)).dropna()
+        if add.empty:
+            return s
+        out = pd.concat([s, add]).sort_index()
+        return out[~out.index.duplicated(keep="last")]
+    except Exception:  # noqa: BLE001
+        return s
+
+
 def _fetch_margin() -> pd.Series:
     """全市场两融余额 = 沪市 + 深市（Phase3 2026-11-02：改 inner join，
-    仅两市均有观测日求和，消除 ffill 人工填充误差；审计C4实测分位差3.94不显著）。"""
+    仅两市均有观测日求和，消除 ffill 人工填充误差；审计C4实测分位差3.94不显著）。
+
+    2026-12-16：金十/东财历史源在 11-05 后停更，用交易所官方接口补最新日期
+    （见 _append_margin_official）；历史段仍走原源，保证长序列与口径不变。"""
     key = "margin_all"
     cached = D._load_cache(key, _ttl())
     if cached is not None:
@@ -282,6 +325,7 @@ def _fetch_margin() -> pd.Series:
     # inner join：仅两市均有观测的日期求和（Phase3，替代原 outer+ffill）
     m = pd.concat(parts, axis=1, keys=["sh", "sz"], sort=True)
     s = (m["sh"] + m["sz"]).dropna().sort_index()
+    s = _append_margin_official(s)
     D._save_cache(key, s)
     return s
 
@@ -442,10 +486,11 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
     }
     # ivix（核心第4项，2026-11-02 升核；抓取失败降级为None→综合权重自动重分配）
     try:
-        core_series["ivix"] = _fetch_ivix()
+        ivix_series = _fetch_ivix()
     except Exception as e:                          # noqa: BLE001
         log(f"[市场情绪] ivix 获取失败：{type(e).__name__}（核心降级）")
-        core_series["ivix"] = pd.Series(dtype=float)
+        ivix_series = pd.Series(dtype=float)
+    core_series["ivix"] = ivix_series
     # 单位换算：ERP 小数→%（×100）、两融原始值→万亿（×1e-12）
     ind = {
         "erp": _ind("erp", core_series["erp"], unit_scale=100),
@@ -463,6 +508,26 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
             ind[k] = {"label": IND_META[k]["label"], "unit": IND_META[k]["unit"],
                       "value": None, "pct": None, "heat": None, "series": [],
                       **{x: IND_META[k].get(x) for x in ("desc", "how", "range", "source", "caveat")}}
+
+    # 数据截止日（2026-12-16 增加）：核心指标源停更时在日志可见，便于兜底
+    def _data_date(x):
+        try:
+            idx = x.index if hasattr(x, "index") else None
+            return str(idx.max())[:10] if idx is not None and len(idx) else "—"
+        except Exception:  # noqa: BLE001
+            return "—"
+    log(f"[市场情绪] 数据截止：PE {real_last}｜两融 {_data_date(margin)}｜"
+        f"iVIX {_data_date(ivix_series)}｜M1-M2 {_data_date(mm)}")
+    # 核心指标落后基准 10 天以上时亮警告（2026-12-16：iVIX 源自 11-18 停更）
+    _lim = pd.Timestamp(real_last) - pd.Timedelta(days=10) if real_last else None
+    if _lim is not None:
+        for _nm, _x in (("两融", margin), ("iVIX", ivix_series)):
+            try:
+                if len(_x) and _x.index.max() < _lim:
+                    log(f"[市场情绪] [警告] {_nm} 数据仅到 {str(_x.index.max())[:10]}，"
+                        f"落后基准 {real_last} 超过10天（源停更？）")
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- 综合温度（仅核心4）----
     heats = {k: ind[k]["heat"] for k in CORE_KEYS}

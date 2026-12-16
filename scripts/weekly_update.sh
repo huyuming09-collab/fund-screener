@@ -64,15 +64,17 @@ fi
 git -c user.name="fund-screener-bot" -c user.email="fund-screener-bot@users.noreply.github.com" \
     commit -m "data: 周更榜单 $(date +%F)" >> "$LOG" 2>&1
 # push 带重试：2026-10-16 实际发生过单次 TLS 失败（GnuTLS recv error -110）导致静默漏推
-for i in 1 2 3; do
+# 2026-12-16：本机 TLS 抖动已多次耗尽 3 次重试（11-29/12-06/12-13 均需手动补推），
+# 将脚本重试与人工兜底口径对齐为 20 次 × 25s（最多约 8 分钟），降低漏推概率。
+for i in $(seq 1 20); do
   if git push >> "$LOG" 2>&1; then
     echo "[$(date '+%F %T')] 已推送，Pages 将自动重新部署" >> "$LOG"
     break
   fi
-  echo "[$(date '+%F %T')] [警告] 第 $i 次推送失败，10s 后重试" >> "$LOG"
-  if [ "$i" = 3 ]; then
+  echo "[$(date '+%F %T')] [警告] 第 $i/20 次推送失败，25s 后重试" >> "$LOG"
+  if [ "$i" = 20 ]; then
     echo "[$(date '+%F %T')] [错误] 推送重试耗尽——本地已提交，下一次运行会携带重推" >> "$LOG"
     exit 1
   fi
-  sleep 10
+  sleep 25
 done

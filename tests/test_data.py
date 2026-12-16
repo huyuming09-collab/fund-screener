@@ -295,3 +295,36 @@ class TestMarketRefreshFlag:
             MK._REFRESH[0] = True
         assert out == "STALE"
         assert calls == [87600]
+
+
+class TestMarketMarginSupplement:
+    """2026-12-16：两融历史源停更，用交易所官方接口补齐最新交易日。"""
+
+    def test_append_official_after_stale_source(self, monkeypatch):
+        import pandas as pd
+        import akshare as ak
+        from fundscorer import market as MK
+        base = pd.Series([1.0e12, 1.1e12],
+                         index=pd.to_datetime(["2026-11-04", "2026-11-05"]))
+        monkeypatch.setattr(
+            ak, "stock_margin_sse",
+            lambda **kw: pd.DataFrame({"信用交易日期": ["2026-11-06"],
+                                       "融资融券余额": [1.2e12]}))
+        monkeypatch.setattr(
+            ak, "stock_margin_szse",
+            lambda date: pd.DataFrame({"融资融券余额": [8000.0]}))  # 亿元
+        out = MK._append_margin_official(base)
+        assert out.index.max() == pd.Timestamp("2026-11-06")
+        assert abs(out.iloc[-1] - 2.0e12) < 1.0
+
+    def test_official_source_failure_keeps_history(self, monkeypatch):
+        import pandas as pd
+        import akshare as ak
+        from fundscorer import market as MK
+        base = pd.Series([1.1e12], index=pd.to_datetime(["2026-11-05"]))
+
+        def boom(**kw):
+            raise RuntimeError("network down")
+        monkeypatch.setattr(ak, "stock_margin_sse", boom)
+        out = MK._append_margin_official(base)
+        assert out is base
