@@ -297,6 +297,50 @@ class TestMarketRefreshFlag:
         assert calls == [87600]
 
 
+class TestOptionImpliedVol:
+    """2026-12-16：iVIX 源停更，改用上交所官方期权风险指标算近月 ATM IV。"""
+
+    def test_atm_nearest_expiry_median(self):
+        import pandas as pd
+        from fundscorer import market as MK
+        df = pd.DataFrame([
+            {"CONTRACT_SYMBOL": "50ETF购12月2850", "DELTA_VALUE": 0.50,
+             "IMPLC_VOLATLTY": 0.15},
+            {"CONTRACT_SYMBOL": "50ETF沽12月2850", "DELTA_VALUE": -0.50,
+             "IMPLC_VOLATLTY": 0.17},
+            {"CONTRACT_SYMBOL": "50ETF购3月2850", "DELTA_VALUE": 0.50,
+             "IMPLC_VOLATLTY": 0.30},
+            {"CONTRACT_SYMBOL": "300ETF购12月2850", "DELTA_VALUE": 0.50,
+             "IMPLC_VOLATLTY": 0.99},
+        ])
+        # 只取最近到期月(12月)、50ETF、ATM 两腿中位数 → 16.0%
+        assert abs(MK._atm_iv_from_risk(df, "20261211") - 16.0) < 1e-6
+
+    def test_atm_month_wrap_and_wide_delta_fallback(self):
+        import pandas as pd
+        from fundscorer import market as MK
+        df = pd.DataFrame([
+            {"CONTRACT_SYMBOL": "50ETF购1月2800", "DELTA_VALUE": 0.80,
+             "IMPLC_VOLATLTY": 0.20},
+            {"CONTRACT_SYMBOL": "50ETF购3月2800", "DELTA_VALUE": 0.80,
+             "IMPLC_VOLATLTY": 0.40},
+        ])
+        # 12月底 → 1月是最近月；无 0.35~0.65 时放宽到 0.2~0.8
+        assert abs(MK._atm_iv_from_risk(df, "20261225") - 20.0) < 1e-6
+
+    def test_official_fetch_series(self, monkeypatch):
+        import pandas as pd
+        import akshare as ak
+        from fundscorer import market as MK
+        monkeypatch.setattr(ak, "option_risk_indicator_sse",
+                            lambda **kw: pd.DataFrame([{"CONTRACT_SYMBOL": "x"}]))
+        monkeypatch.setattr(MK, "_atm_iv_from_risk",
+                            lambda df, date: 14.0 if date == "20261210" else 15.0)
+        out = MK._fetch_ivix_official("20261210", "20261211")
+        assert list(out.index.strftime("%Y%m%d")) == ["20261210", "20261211"]
+        assert list(out.values) == [14.0, 15.0]
+
+
 class TestMarketMarginSupplement:
     """2026-12-16：两融历史源停更，用交易所官方接口补齐最新交易日。"""
 

@@ -2,11 +2,12 @@
 """市场情绪模块（v2.1，用户 2026-11-01）。
 
 8 指标 → 综合市场温度（0-100，越高越热）+ 历史走势图 + 牛熊对照回测。
-核心4（进综合）：股债利差ERP / 估值分位PE / 两融余额(沪深) / M1-M2剪刀差。
-进阶/新增4（独立参考）：iVIX波指 / 新发基金规模 / 巴菲特指数 / 全市场破净率。
+核心4（进综合）：股债利差ERP / 两融余额(沪深) / 50ETF期权隐含波动率 / M1-M2剪刀差。
+参考4：中证全指PE / 新发基金规模 / 巴菲特指数 / 全市场破净率。
 
 数据源（均已实测）：中证官网PE+收盘(load_cs) / 东方财富10Y国债 / 央行货币供应量 /
-沪深两融 / 50ETF期权iVIX / 天天基金新发 / 统计局GDP+总市值 / 全市场破净统计。
+沪深两融 / 上交所50ETF期权隐含波动率（原iVIX，2026-11-19起官方补源） /
+天天基金新发 / 统计局GDP+总市值 / 全市场破净统计。
 输出 web/market.js（window.MARKET_DATA），供 market.html / home.html 渲染。
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ OUT_JS = ROOT / "web" / "market.js"
 # 2026-11-02 数据定权：8指标热度相关矩阵129月对齐，iVIX与两融ρ=-0.092近正交，
 # 4核+iVIX平均|ρ|=0.304 优于3核0.519、含pe现状0.631（pe与erp ρ=0.825双计）。
 # ERP最大=估值优先；两融+iVIX拆分情绪；M1M2最低(月更滞后+2025口径调整)。
+# 2026-12-16：iVIX 源停更，核心第4项改为上交所官方50ETF近月ATM IV（权重/历史不变）。
 WEIGHTS = {"erp": 0.40, "margin": 0.25, "ivix": 0.20, "m1m2": 0.15}
 # 温度等级（0-100，越高越热）——保留5级（用户2026-11-02定；D2显示>80档12月-12.47%
 # 与60-80档-1.93%差6倍，5级保住热端分级；文案标注冷端弱/热端强）
@@ -58,11 +60,12 @@ IND_META = {
              "range": ">0 扩张；<0 收缩。看方向比看绝对值更重要。",
              "source": "中国人民银行（月更）",
              "caveat": "M1统计口径2025年1月有调整（纳入个人活期存款等），历史序列存在新旧口径拼接；且月更滞后约2周。"},
-    "ivix": {"label": "iVIX 波指", "unit": "点", "invert": True,
-             "desc": "50ETF期权隐含波动率，A股版恐慌指数",
-             "how": "iVIX 越高 = 市场越恐慌（常对应底部）；越低 = 越平静（可能过热）。与两融互补：两融看杠杆、iVIX 看恐慌。",
+    "ivix": {"label": "50ETF期权隐含波动率", "unit": "%", "invert": True,
+             "desc": "50ETF期权隐含波动率，A股版恐慌指数（原 iVIX）",
+             "how": "取近月平值50ETF期权（|Delta| 0.35~0.65）隐含波动率中位数；越高=越恐慌（常对应底部），越低=越平静（可能过热）。2026-11-19 起用上交所官方期权风险指标；此前为期权论坛 QVIX（iVIX）历史。",
              "range": ">30 恐慌；20~30 正常；<20 平静。",
-             "source": "上交所 50ETF 期权"},
+             "source": "上交所 50ETF 期权（官方风险指标）",
+             "caveat": "2026-11-19 起改为官方近月平值 ATM 隐含波动率，与早期 QVIX 口径略有差异；两段拼接延续 5 年分位。"},
     "newfund": {"label": "新发基金规模", "unit": "亿", "invert": False,
                 "desc": "基金发行募集热度，经典反向情绪指标",
                 "how": "单月新发基金募集规模。发行火爆 = 散户入场 = 情绪顶部；发行冰点 = 底部。",
@@ -330,18 +333,94 @@ def _fetch_margin() -> pd.Series:
     return s
 
 
+def _atm_iv_from_risk(df: pd.DataFrame, date: str) -> float | None:
+    """从 SSE 期权风险指标表提取近月平值 50ETF 期权隐含波动率（百分数）。
+
+    口径：只取 50ETF 合约；按月份推最近到期月；优先 |Delta| 0.35~0.65，
+    不足再放宽到 0.2~0.8，仍无则取该月全部有效合约；用中位数抗极端值。
+    """
+    try:
+        if df is None or df.empty:
+            return None
+        x = df[df["CONTRACT_SYMBOL"].astype(str).str.contains("50ETF", na=False)].copy()
+        if x.empty:
+            return None
+        x["iv"] = pd.to_numeric(x["IMPLC_VOLATLTY"], errors="coerce")
+        x["delta"] = pd.to_numeric(x["DELTA_VALUE"], errors="coerce")
+        x = x[(x["iv"] > 0) & x["delta"].notna()].copy()
+        if x.empty:
+            return None
+        x["mon"] = pd.to_numeric(
+            x["CONTRACT_SYMBOL"].astype(str).str.extract(r"50ETF[购沽](\d+)月")[0],
+            errors="coerce")
+        x = x[x["mon"].notna()].copy()
+        if x.empty:
+            return None
+        cur = int(str(date)[4:6])
+        x["ahead"] = (x["mon"] - cur) % 12
+        g = x[x["ahead"] == x["ahead"].min()]
+        atm = g[g["delta"].abs().between(0.35, 0.65)]
+        if atm.empty:
+            atm = g[g["delta"].abs().between(0.2, 0.8)]
+        if atm.empty:
+            atm = g
+        return float(atm["iv"].median() * 100.0)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fetch_ivix_official(start, end) -> pd.Series:
+    """用上交所官方期权风险指标补 50ETF 隐含波动率（逐交易日；失败跳过）。"""
+    import akshare as ak
+    vals = {}
+    for d in pd.bdate_range(start, end):
+        ds = d.strftime("%Y%m%d")
+        try:
+            df = ak.option_risk_indicator_sse(date=ds)
+            v = _atm_iv_from_risk(df, ds)
+            if v is not None:
+                vals[pd.Timestamp(d)] = v
+        except Exception:  # noqa: BLE001
+            continue
+    return pd.Series(vals, dtype=float).sort_index()
+
+
 def _fetch_ivix() -> pd.Series:
-    """iVIX 波指（50ETF期权隐含波动率，日频）。"""
+    """50ETF 期权隐含波动率（iVIX 的稳定延续）。
+
+    历史段：期权论坛 QVIX（akshare 接口，2026-11-18 后停更）；
+    新段：上交所官方期权风险指标 → 近月平值 ATM IV（2026-11-19 起）。
+    两段数值在重叠日接近（11-17/18 官方 14.7/14.65 vs iVIX 14.48/14.8），
+    用 join 拼接延续 5 年历史分位；官方源失败则保留已有序列不中断。
+    """
     key = "ivix"
     cached = D._load_cache(key, _ttl())
     if cached is not None:
         return cached
-    import akshare as ak
-    df = ak.index_option_50etf_qvix()
-    s = pd.Series(pd.to_numeric(df["close"], errors="coerce").values,
-                  index=pd.to_datetime(df["date"])).dropna().sort_index()
-    D._save_cache(key, s)
-    return s
+    old = D._load_cache(key, 10 * 365 * 24)   # 过期缓存也读出来做历史底座
+    base = old if old is not None else pd.Series(dtype=float)
+    try:
+        import akshare as ak
+        df = ak.index_option_50etf_qvix()
+        q = pd.Series(pd.to_numeric(df["close"], errors="coerce").values,
+                      index=pd.to_datetime(df["date"])).dropna().sort_index()
+        if not q.empty:
+            base = pd.concat([q, base]).sort_index() if not base.empty else q
+    except Exception:  # noqa: BLE001
+        pass
+    base = base[~base.index.duplicated(keep="last")].sort_index()
+    today = pd.Timestamp.today().normalize()
+    start = (base.index.max() + pd.Timedelta(days=1)) if not base.empty \
+        else (today - pd.Timedelta(days=120))
+    if (today - start).days > 180:              # 防止空缓存/长期停机时一次抓太多
+        start = today - pd.Timedelta(days=180)
+    if start <= today:
+        add = _fetch_ivix_official(start, today)
+        if not add.empty:
+            base = pd.concat([base, add]).sort_index() if not base.empty else add
+            base = base[~base.index.duplicated(keep="last")]
+    D._save_cache(key, base)
+    return base
 
 
 def _fetch_newfund() -> pd.Series:
@@ -484,11 +563,11 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
         "erp": erp, "margin": margin,
         "m1m2": mm["scissor"] if (mm is not None and "scissor" in mm) else pd.Series(dtype=float),
     }
-    # ivix（核心第4项，2026-11-02 升核；抓取失败降级为None→综合权重自动重分配）
+    # 期权IV（核心第4项，2026-11-02 升核；2026-12-16 起用交易所官方ATM IV延续）
     try:
         ivix_series = _fetch_ivix()
     except Exception as e:                          # noqa: BLE001
-        log(f"[市场情绪] ivix 获取失败：{type(e).__name__}（核心降级）")
+        log(f"[市场情绪] 期权IV 获取失败：{type(e).__name__}（核心降级）")
         ivix_series = pd.Series(dtype=float)
     core_series["ivix"] = ivix_series
     # 单位换算：ERP 小数→%（×100）、两融原始值→万亿（×1e-12）
@@ -517,11 +596,11 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
         except Exception:  # noqa: BLE001
             return "—"
     log(f"[市场情绪] 数据截止：PE {real_last}｜两融 {_data_date(margin)}｜"
-        f"iVIX {_data_date(ivix_series)}｜M1-M2 {_data_date(mm)}")
+        f"期权IV {_data_date(ivix_series)}｜M1-M2 {_data_date(mm)}")
     # 核心指标落后基准 10 天以上时亮警告（2026-12-16：iVIX 源自 11-18 停更）
     _lim = pd.Timestamp(real_last) - pd.Timedelta(days=10) if real_last else None
     if _lim is not None:
-        for _nm, _x in (("两融", margin), ("iVIX", ivix_series)):
+        for _nm, _x in (("两融", margin), ("期权IV", ivix_series)):
             try:
                 if len(_x) and _x.index.max() < _lim:
                     log(f"[市场情绪] [警告] {_nm} 数据仅到 {str(_x.index.max())[:10]}，"
