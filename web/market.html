@@ -71,6 +71,7 @@ h2.sec .hint{font-size:11px;color:var(--sub);font-weight:500;margin-left:6px;}
 .icard .val{font-size:20px;font-weight:700;line-height:1.1;}
 .icard .val .u{font-size:11px;font-weight:500;color:var(--sub);margin-left:2px;}
 .icard .pct{font-size:10.5px;font-weight:600;margin-top:4px;}
+.icard .date{font-size:9.5px;color:var(--sub);margin-top:3px;}
 .icard .more{font-size:10px;color:var(--accent-ink);margin-top:5px;font-weight:600;}
 .icard.open{grid-column:1/-1;}
 /* 详情面板 */
@@ -315,6 +316,7 @@ if (!M || !M.indicators){
     el.innerHTML='<div class="lab"><i class="dot" style="background:'+heatColor(v.heat)+'"></i>'+v.label+'</div>'
       +'<div class="val">'+(v.value==null?'—':v.value)+'<span class="u">'+(v.unit||'')+'</span></div>'
       +'<div class="pct" style="color:'+heatColor(v.heat)+'">热度分位 '+pct+'</div>'
+      +(v.data_date?'<div class="date">数据截至 '+v.data_date+'</div>':'')
       +'<div class="more">'+concl(k,v)+' ▸</div>';
     el.onclick=function(){ toggleDetail(k, v, el, container); };
     container.appendChild(el);
@@ -343,7 +345,12 @@ if (!M || !M.indicators){
       +'</div>'
       +'<div class="rules"><b>怎么算：</b>'+v.how+'</div>'
       +'<div class="rules"><b>常见范围：</b>'+v.range+'</div>'
-      +'<div class="rules" style="opacity:.7">数据来源：'+v.source+'</div>';
+      +'<div class="rules" style="opacity:.7">数据来源：'+v.source+(v.data_date?' ｜ 数据截至：'+v.data_date:'')+'</div>';
+    if (k==='m1m2' && v.m2_ref) {
+      var mr=v.m2_ref;
+      d.innerHTML += '<div class="rules"><b>参考 M2同比：</b>'+mr.value+(mr.unit||'')
+        +'（热度分位 '+(mr.pct==null?'—':Math.round(mr.pct)+'%')+'，截至 '+(mr.data_date||'—')+'）</div>';
+    }
     cardEl.insertAdjacentElement('afterend', d);
     var box=d.querySelector('.chartbox');
     var series=JSON.parse(decodeURIComponent(box.dataset.raw));

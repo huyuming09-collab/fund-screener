@@ -60,7 +60,7 @@ IND_META = {
              "how": "剪刀差为正且持续上行 = 信用扩张（常对应大行情）；持续为负 = 信用收缩。",
              "range": ">0 扩张；<0 收缩。看方向比看绝对值更重要。",
              "source": "中国人民银行（月更）",
-             "caveat": "M1统计口径2025年1月有调整（纳入个人活期存款等），历史序列存在新旧口径拼接；且月更滞后约2周。"},
+             "caveat": "M1统计口径2025年1月有调整（纳入个人活期存款等），历史序列存在新旧口径拼接；且月更滞后约2周。详情页同时给出 M2同比参考。"},
     "ivix": {"label": "50ETF期权隐含波动率", "unit": "%", "invert": True,
              "desc": "50ETF期权隐含波动率，A股版恐慌指数（原 iVIX）",
              "how": "取近月平值50ETF期权（|Delta| 0.35~0.65）隐含波动率中位数；越高=越恐慌（常对应底部），越低=越平静（可能过热）。使用上交所官方期权风险指标，2015-2026 历史已回补。",
@@ -69,9 +69,10 @@ IND_META = {
              "caveat": "与原 QVIX/iVIX 不是同一计算口径（月度热度相关 0.95、均值差约 -0.4 点）；官方历史缺失时回退 QVIX，综合分约偏高 3 分（12-11 实测 56.5 vs 53.3）。"},
     "newfund": {"label": "新发基金规模", "unit": "亿", "invert": False,
                 "desc": "基金发行募集热度，经典反向情绪指标",
-                "how": "单月新发基金募集规模。发行火爆 = 散户入场 = 情绪顶部；发行冰点 = 底部。",
+                "how": "单月新发基金募集规模（仅完整月）。发行火爆 = 散户入场 = 情绪顶部；发行冰点 = 底部。",
                 "range": "分位 >80% 发行过热（顶部信号）；<20% 冰点（底部信号）。",
-                "source": "天天基金"},
+                "source": "天天基金",
+                "caveat": "当前月尚未走完，暂不计入；历史分位只按完整月算。"},
     "buffett": {"label": "巴菲特指数", "unit": "%", "invert": False,
                 "desc": "证券化率 = A股总市值 / GDP，超长周期牛熊锚",
                 "how": "总市值 ÷ 过去4季度滚动GDP。巴菲特经典阈值。",
@@ -432,6 +433,18 @@ def _fetch_ivix() -> pd.Series:
     return base
 
 
+def _drop_incomplete_month(s: pd.Series, today=None) -> pd.Series:
+    """月度序列去掉尚未走完的当前月（新发基金等按月累计，半截月不可比）。"""
+    if s is None or s.empty:
+        return s
+    s = s.dropna().sort_index()
+    if s.empty:
+        return s
+    cur = (pd.Timestamp(today) if today is not None else pd.Timestamp.today()) \
+        .to_period("M").to_timestamp()
+    return s[s.index < cur] if s.index.max() >= cur else s
+
+
 def _fetch_newfund() -> pd.Series:
     """新发基金募集规模（月度，亿份）。
 
@@ -442,7 +455,7 @@ def _fetch_newfund() -> pd.Series:
     key = "newfund"
     cached = D._load_cache(key, _ttl())
     if cached is not None:
-        return cached
+        return _drop_incomplete_month(cached)
     import akshare as ak
     df = ak.fund_new_found_em().copy()
     df["d"] = pd.to_datetime(df["成立日期"], errors="coerce")
@@ -452,6 +465,7 @@ def _fetch_newfund() -> pd.Series:
     if "基金类型" in df.columns:
         df = df[df["基金类型"].astype(str).str.contains("股票|混合", na=False)]
     s = df.groupby(df["d"].dt.to_period("M").dt.to_timestamp())["amt"].sum().sort_index()
+    s = _drop_incomplete_month(s)
     D._save_cache(key, s)
     return s
 
@@ -531,7 +545,7 @@ def _ind(key: str, series: pd.Series, unit_scale: float = 1.0, window: int = 5) 
     s = series.dropna().sort_index() if series is not None else pd.Series(dtype=float)
     if s.empty:
         return {"label": meta["label"], "unit": meta["unit"], "value": None,
-                "pct": None, "heat": None, "series": [], **{
+                "pct": None, "heat": None, "series": [], "data_date": None, **{
                     k: meta.get(k) for k in ("desc", "how", "range", "source", "caveat")}}
     pct = _pct_rank(s, window)
     # 序列与 value 同单位（2026-11-04 修复：原 series 未做 unit_scale 换算，ERP 序列全是
@@ -541,10 +555,28 @@ def _ind(key: str, series: pd.Series, unit_scale: float = 1.0, window: int = 5) 
     return {"label": meta["label"], "unit": meta["unit"],
             "value": round(val, 2), "pct": pct,
             "heat": _heat_of(pct, invert=meta["invert"]),
-            "series": _sample(sd),
+            "series": _sample(sd), "data_date": str(s.index.max())[:10],
             "desc": meta.get("desc"), "how": meta.get("how"),
             "range": meta.get("range"), "source": meta.get("source"),
             "caveat": meta.get("caveat")}
+
+
+def _fetch_or_stale(fn, key: str, name: str, log, default=None):
+    """抓取失败时回退过期缓存（2026-12-17：核心/参考指标单点降级，不拖垮全段）。"""
+    try:
+        return fn()
+    except Exception as e:                          # noqa: BLE001
+        log(f"[市场情绪] {name} 抓取失败：{type(e).__name__}: {str(e)[:60]}（尝试旧缓存）")
+        old = D._load_cache(key, 10 * 365 * 24)
+        if old is not None:
+            try:
+                d = str(old.index.max())[:10] if hasattr(old, "index") and len(old) else "—"
+            except Exception:  # noqa: BLE001
+                d = "—"
+            log(f"[市场情绪] {name} 使用旧缓存（截至 {d}）")
+            return old
+        log(f"[市场情绪] {name} 无旧缓存，按缺失处理")
+        return default
 
 
 def build_market(log=print, refresh: bool = True) -> dict | None:
@@ -555,26 +587,39 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
     t0 = time.time()
     try:
         pe, close, real_last = _fetch_pe_close()
-        bond = _fetch_bond10()
-        mm = _fetch_m1m2()
-        margin = _fetch_margin()
     except Exception as e:                          # noqa: BLE001
-        log(f"[市场情绪] 核心数据获取失败：{type(e).__name__}: {e}")
-        return None
+        log(f"[市场情绪] PE 抓取失败：{type(e).__name__}: {str(e)[:60]}（尝试旧缓存）")
+        _old_refresh = _REFRESH[0]
+        _REFRESH[0] = False
+        try:
+            pe, close, real_last = _fetch_pe_close()
+        except Exception as e2:                     # noqa: BLE001
+            log(f"[市场情绪] PE 旧缓存也失败：{type(e2).__name__}: {str(e2)[:60]}")
+            return None
+        finally:
+            _REFRESH[0] = _old_refresh
     if pe is None or pe.empty:
         log("[市场情绪] PE 数据缺失，跳过")
         return None
+    # 2026-12-17：其余核心单点降级 + 旧缓存兜底；缺指标由 _composite 自动重分配权重
+    bond = _fetch_or_stale(_fetch_bond10, "bond10_yield", "10Y国债", log,
+                           pd.Series(dtype=float))
+    mm = _fetch_or_stale(_fetch_m1m2, "m1m2", "M1-M2", log, None)
+    margin = _fetch_or_stale(_fetch_margin, "margin_all", "两融", log,
+                             pd.Series(dtype=float))
 
     # 日频指标对齐到 PE 的 asof（2026-12-16）：周中若缓存已有更新日，不能把
     # 12-16 的期权IV/两融混进 asof=12-11 的分数（否则分数与基准日不一致）。
     _cut = pd.Timestamp(real_last) if real_last else None
     if _cut is not None:
-        bond = bond[bond.index <= _cut]
-        margin = margin[margin.index <= _cut] if margin is not None else margin
+        if bond is not None and not bond.empty:
+            bond = bond[bond.index <= _cut]
+        if margin is not None and not margin.empty:
+            margin = margin[margin.index <= _cut]
 
     # ---- 核心4（进综合）----
     erp = (1.0 / pe.replace(0, pd.NA) - bond.reindex(pe.index, method="ffill") / 100.0).dropna() \
-        if not pe.empty else pd.Series(dtype=float)
+        if (not pe.empty and bond is not None and not bond.empty) else pd.Series(dtype=float)
     core_series = {
         "erp": erp, "margin": margin,
         "m1m2": mm["scissor"] if (mm is not None and "scissor" in mm) else pd.Series(dtype=float),
@@ -585,7 +630,7 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
     except Exception as e:                          # noqa: BLE001
         log(f"[市场情绪] 期权IV 获取失败：{type(e).__name__}（核心降级）")
         ivix_series = pd.Series(dtype=float)
-    if _cut is not None:
+    if _cut is not None and ivix_series is not None and not ivix_series.empty:
         ivix_series = ivix_series[ivix_series.index <= _cut]
     core_series["ivix"] = ivix_series
     # 单位换算：ERP 小数→%（×100）、两融原始值→万亿（×1e-12）
@@ -596,15 +641,32 @@ def build_market(log=print, refresh: bool = True) -> dict | None:
         "ivix": _ind("ivix", core_series["ivix"]),
     }
     # ---- 进阶/参考4（pe降为参考 + 3个独立指标，失败不影响核心）----
-    for k, fn in (("pe", lambda: pe), ("newfund", _fetch_newfund),
-                  ("buffett", _fetch_buffett), ("breaknet", _fetch_breaknet)):
+    for k, fn, key in (("pe", lambda: pe, None), ("newfund", _fetch_newfund, "newfund"),
+                       ("buffett", _fetch_buffett, "buffett"),
+                       ("breaknet", _fetch_breaknet, "breaknet")):
+        empty = pd.Series(dtype=float)
         try:
-            ind[k] = _ind(k, fn())
+            series = fn() if key is None else _fetch_or_stale(fn, key, k, log, empty)
+            if k == "newfund":
+                series = _drop_incomplete_month(series)
+            ind[k] = _ind(k, series)
         except Exception as e:                      # noqa: BLE001
             log(f"[市场情绪] {k} 获取失败：{type(e).__name__}: {str(e)[:40]}（跳过该指标）")
-            ind[k] = {"label": IND_META[k]["label"], "unit": IND_META[k]["unit"],
-                      "value": None, "pct": None, "heat": None, "series": [],
-                      **{x: IND_META[k].get(x) for x in ("desc", "how", "range", "source", "caveat")}}
+            ind[k] = _ind(k, empty)
+
+    # M1-M2 口径风险参考（2026-12-17）：把稳定口径的 M2同比挂在 M1-M2 详情里，
+    # 不改核心权重/综合分——M1 2025 口径调整期间，让读者能同时看到 M2 的方向。
+    if mm is not None and "m2" in mm and "m1m2" in ind:
+        m2 = mm["m2"].dropna().sort_index()
+        if not m2.empty:
+            p2 = _pct_rank(m2, 5)
+            if p2 is not None:
+                ind["m1m2"]["m2_ref"] = {
+                    "label": "M2同比", "unit": "%",
+                    "value": round(float(m2.iloc[-1]), 2), "pct": p2,
+                    "heat": _heat_of(p2, invert=False),
+                    "data_date": str(m2.index.max())[:10],
+                }
 
     # 数据截止日（2026-12-16 增加）：核心指标源停更时在日志可见，便于兜底
     def _data_date(x):

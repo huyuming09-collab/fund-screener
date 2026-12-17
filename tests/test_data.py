@@ -402,3 +402,53 @@ class TestMarketMarginSupplement:
         monkeypatch.setattr(ak, "stock_margin_sse", boom)
         out = MK._append_margin_official(base)
         assert out is base
+
+
+class TestMarketRobustness:
+    """2026-12-17：月度新发基金去半截月、指标 data_date、单指标旧缓存兜底。"""
+
+    def test_drop_incomplete_month(self):
+        import pandas as pd
+        from fundscorer import market as MK
+        s = pd.Series([1.0, 2.0, 0.5],
+                      index=pd.to_datetime(["2026-10-01", "2026-11-01", "2026-12-01"]))
+        out = MK._drop_incomplete_month(s, today="2026-12-17")
+        assert list(out.index.strftime("%Y-%m")) == ["2026-10", "2026-11"]
+
+    def test_drop_incomplete_month_keeps_complete_series(self):
+        import pandas as pd
+        from fundscorer import market as MK
+        s = pd.Series([1.0, 2.0], index=pd.to_datetime(["2026-10-01", "2026-11-01"]))
+        out = MK._drop_incomplete_month(s, today="2026-12-17")
+        assert list(out.index.strftime("%Y-%m")) == ["2026-10", "2026-11"]
+
+    def test_ind_has_data_date(self):
+        import pandas as pd
+        from fundscorer import market as MK
+        s = pd.Series([1.0, 2.0],
+                      index=pd.to_datetime(["2026-12-10", "2026-12-11"]))
+        ind = MK._ind("margin", s)
+        assert ind["data_date"] == "2026-12-11"
+
+    def test_fetch_or_stale_falls_back_to_cache(self, monkeypatch):
+        import pandas as pd
+        from fundscorer import market as MK
+        old = pd.Series([1.0], index=pd.to_datetime(["2026-12-11"]))
+        monkeypatch.setattr(MK.D, "_load_cache", lambda key, hours: old)
+
+        def boom():
+            raise RuntimeError("network down")
+
+        out = MK._fetch_or_stale(boom, "bond10_yield", "10Y国债", lambda s: None)
+        assert out is old
+
+    def test_fetch_or_stale_returns_default_without_cache(self, monkeypatch):
+        from fundscorer import market as MK
+        monkeypatch.setattr(MK.D, "_load_cache", lambda key, hours: None)
+
+        def boom():
+            raise RuntimeError("network down")
+
+        out = MK._fetch_or_stale(boom, "bond10_yield", "10Y国债", lambda s: None,
+                                 default="EMPTY")
+        assert out == "EMPTY"
