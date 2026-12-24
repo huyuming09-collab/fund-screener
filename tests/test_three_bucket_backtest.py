@@ -178,3 +178,90 @@ def test_sentiment_tilt_capped_at_10pp():
     assert bt._sentiment_tilt(100) == -10.0
     for s in range(0, 101):
         assert abs(bt._sentiment_tilt(s)) <= 10.0
+
+
+# ---------------------------------------------------------------- 交易成本只对交易额收取
+#
+# 2026-12-24 用户质疑「只买长债年化都比这个高」后查出的真 bug：
+# 再平衡时写成 `units = {k: new_units[k] * (1 - COST_ONEWAY)}`，对【整个组合】
+# 收 0.30%，而不是对【实际交易额】收。11.5 年 47 次再平衡，累计扣掉初始本金的
+# 16.11%（实际应 0.32%），静态平衡组合年化被低估约 1.24pp/年。
+# 下面两条测试让这个 bug 无法再回来。
+
+
+def test_rebalance_fee_charged_on_traded_amount_not_whole_portfolio():
+    """零换手情形下，除首次建仓外不得再扣任何费用。
+
+    构造四个桶月收益完全相同 → 权重永不偏离目标 → 每季强制再平衡但实际交易额=0。
+    此时净值必须精确等于 (1-建仓成本) × (1+月收益)^(n-1)。
+    若回到「对全部资产收费」的写法，每个季末都会再乘 (1-0.003)，本测试必失败。
+    """
+    n, r = 60, 0.004
+    idx = pd.date_range("2016-01-31", periods=n, freq="ME")
+    rets = pd.DataFrame({"D": r, "B": r, "A": r, "E1": r, "E2": r}, index=idx)
+    sig = pd.DataFrame({"score": 50.0, "weather": 50.0}, index=idx)
+    base = bt.PROFILES["B0 平衡（默认）"]
+    tg = bt.build_targets(base, sig, dynamic=False)
+
+    # 注意：_simulate_once 会用 ammo_rate/12 覆盖 A 桶收益，
+    # 故这里必须把 ammo_rate 设成 12*r，四桶月收益才真正相同、权重才不漂移。
+    res = bt.simulate(rets, tg, equity_col="E2", start=idx[0], end=idx[-1],
+                      ammo_rate=12.0 * r, monthly_inflow=0.0, dynamic_cashflow=False)
+    nav = res["nav_twr"]
+    expected = (1.0 - bt.COST_ONEWAY) * (1.0 + r) ** (len(nav) - 1)
+
+    # 再平衡确实被触发过（否则本测试会空过）
+    assert res["turnover_oneway_annual"] < 1e-9, "本例应为零换手"
+    assert abs(float(nav.iloc[-1]) - expected) < 1e-10, (
+        f"零换手仍被扣费：实际 {float(nav.iloc[-1]):.10f} vs 应有 {expected:.10f}")
+
+
+def test_cost_drag_scales_with_turnover_not_rebalance_count():
+    """成本拖累应正比于换手额，而非再平衡次数。
+
+    同一场景跑两遍（成本 0 与 0.30%），终值之比应约等于
+    (1 - 2×年单边换手×成本)^年数；若按再平衡次数收全仓费用，差距会大一个数量级。
+    """
+    n = 120
+    idx = pd.date_range("2016-01-31", periods=n, freq="ME")
+    # 四个桶收益不同 → 权重真实漂移 → 存在真实换手
+    rets = pd.DataFrame({
+        "D": 0.0060 + 0.004 * np.sin(np.arange(n) / 7.0),
+        "B": 0.0015 + 0.001 * np.sin(np.arange(n) / 11.0),
+        "A": 0.0012,
+        "E1": 0.0040 + 0.010 * np.sin(np.arange(n) / 5.0),
+        "E2": 0.0040 + 0.010 * np.sin(np.arange(n) / 5.0),
+    }, index=idx)
+    sig = pd.DataFrame({"score": 50.0, "weather": 50.0}, index=idx)
+    base = bt.PROFILES["B0 平衡（默认）"]
+    tg = bt.build_targets(base, sig, dynamic=False)
+
+    kw = dict(equity_col="E2", start=idx[0], end=idx[-1], ammo_rate=0.015,
+              monthly_inflow=0.0, dynamic_cashflow=False)
+    original = bt.COST_ONEWAY
+    try:
+        bt.COST_ONEWAY = 0.0
+        free = bt.simulate(rets, tg, **kw)
+        bt.COST_ONEWAY = 0.003
+        paid = bt.simulate(rets, tg, **kw)
+    finally:
+        bt.COST_ONEWAY = original
+
+    assert paid["turnover_oneway_annual"] > 1e-4, "本例应有真实换手"
+    nav_free = float(free["nav_twr"].iloc[-1])
+    nav_paid = float(paid["nav_twr"].iloc[-1])
+    years = len(free["nav_twr"]) / 12.0
+    turn = paid["turnover_oneway_annual"]
+
+    # 成本拖累 = 首次建仓（全额本金付一次单边成本）+ 再平衡（买卖两腿各付一次）。
+    # 实测 0.004186 vs 理论 0.003000 + 0.001190 = 0.004190。
+    expected_drag = 0.003 + 2.0 * turn * 0.003 * years
+    actual_drag = (nav_free - nav_paid) / nav_free
+    assert 0 < actual_drag < expected_drag * 1.5, (
+        f"成本拖累异常：实际 {actual_drag:.6f}，量级应约 {expected_drag:.6f}")
+
+    # 明确排除「按次收全仓费用」：那种写法拖累 ≈ 次数×成本，会远大于此上限
+    n_rebalance = int(round(years * 4))          # 每季一次
+    wrong_drag = 1.0 - (1.0 - 0.003) ** n_rebalance
+    assert actual_drag < wrong_drag * 0.5, (
+        f"拖累 {actual_drag:.6f} 接近「按次收全仓」的错误量级 {wrong_drag:.6f}")

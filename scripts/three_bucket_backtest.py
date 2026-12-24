@@ -538,9 +538,18 @@ def _simulate_once(
             new_units = {}
             for k in KEYS:
                 new_units[k] = tgt[k] * total
-            moved = sum(abs(new_units[k] - units[k]) for k in KEYS) / 2.0
+            # 交易额（双边）：Σ|目标-当前|；单边换手额为其一半。
+            # 成本只对【实际交易额】收取：卖出腿与买入腿各付一次单边成本，
+            # 与 alloc_backtest.py 的 `nav *= 1.0 - cost * turn` 同一口径。
+            # 2026-12-24 修：原写法对【全部资产】收 COST_ONEWAY，使每次再平衡
+            # 都扣掉整个组合的 0.30%（11.5 年累计 16.11% 本金，实际应 0.32%），
+            # 静态平衡组合年化被低估约 1.24pp/年（3.23% → 4.43%）。
+            traded = sum(abs(new_units[k] - units[k]) for k in KEYS)
+            moved = traded / 2.0
             turnover += moved / total if total > 0 else 0.0
-            units = {k: new_units[k] * (1.0 - COST_ONEWAY) for k in KEYS}
+            fee = traded * COST_ONEWAY
+            scale = (total - fee) / total if total > 0 else 1.0
+            units = {k: new_units[k] * scale for k in KEYS}
             total = sum(units.values())
         nav.append({"date": d, "nav": total, **{f"w_{k}": units[k] / total for k in KEYS}})
 
