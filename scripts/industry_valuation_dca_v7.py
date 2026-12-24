@@ -200,7 +200,10 @@ def unit_nav(values, flow_in):
 
 def summarize(uni, r, bm, grid, comp_pct_s=None, close_at=None):
     bond = v2.bench_same_flows_bond(r["flows"], bm, grid)
-    hold = v2.bench_same_flows_hold(uni, {x[0]: x[6] for x in uni}, r["flows"], grid)
+    # 2026-12-25 修正：close_at 必须是**与网格对齐**的周频序列（x[6] 是日频，
+    # 按周 idx 取 iloc 会取到完全错误的日期 → 等权持有基准失真）。main 现在传入 cl。
+    cl = close_at if close_at is not None else {x[0]: x[6] for x in uni}
+    hold = v2.bench_same_flows_hold(uni, cl, r["flows"], grid)
     d = {k: r[k] for k in ("irr", "twr", "mdd", "total_invested", "end_value", "multiple",
                            "cash_share_avg", "n_buys", "buy_weeks", "n_sell_weeks", "sell_by_tier")}
     u = unit_nav(r["values"], r["flow_in"])
@@ -291,7 +294,7 @@ def main():
     rows = []
     for name, buy, sell, N in CONFIGS:
         r = run(uni, cs, cl, grid, bm, buy_tiers=buy, sell_tiers=sell, N=N)
-        s = summarize(uni, r, bm, grid)
+        s = summarize(uni, r, bm, grid, close_at=cl)
         rows.append({"name": name, "buy": buy, "sell": sell, "N": N, **s})
         print(f"{name:<22} IRR {v2.fmt(s['irr']):>7} TWR {v2.fmt(s['twr']):>7} 回撤 {v2.fmt(s['mdd'],1):>7} "
               f"多倍 {s['multiple']:.2f} 期末 {s['end_value']:.2f} 投入 {s['total_invested']:.1f} "
