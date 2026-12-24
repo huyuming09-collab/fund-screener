@@ -13,12 +13,13 @@
 
     # 常用参数
     .venv\\Scripts\\python.exe scripts\\portfolio_tool.py --profile 稳健 --new-money 3000
-    .venv\\Scripts\\python.exe scripts\\portfolio_tool.py --monthly-dca 2000 --dca-code SH000922
+    .venv\\Scripts\\python.exe scripts\\portfolio_tool.py --monthly-dca 2000 --dca-code CSIH30269
     .venv\\Scripts\\python.exe scripts\\portfolio_tool.py --json out.json
 
 这是**研究参考工具**：只读现有项目产出的 web/data.js，不改任何评分权重、
 筛选阈值、红线参数，不写回数据文件。输出不构成投资建议。
-设计与证据见 docs/31-三仓组合回测与参考工具.md。
+设计与证据见 docs/32-三仓回测v2与参考工具口径修正.md（口径与数字）、
+docs/31-三仓组合回测与参考工具.md（第一版设计，部分结论已作废，见该文档顶部 §0-A）。
 """
 from __future__ import annotations
 
@@ -39,23 +40,25 @@ TEMPLATE = {
         "这是你的输入文件，放在 data/ 下，已被 .gitignore 忽略，不会进仓库。",
         "holdings 每笔：name 名称、amount 金额（元）、bucket 可选（D/B/A/E），",
         "  bucket 不填时按名称关键词自动推断，推断结果会在输出里列出供你核对。",
-        "  D=红利+自由现金流  B=债仓·纯债  A=债仓·弹药/现金  E=低估定投股票",
+        "  D=红利低波  B=债仓·纯债  A=债仓·弹药/现金  E=行业指数股票",
         "  名称含「固收+」的会按 50/50 自动拆成 B 与 E 两条。",
+        "  口径说明（2026-12-24 用户修正）：D 只用红利低波/红利低波100（不用中证红利、不含自由现金流）；",
+        "  E 用行业指数（不用宽基、不用海外）。口径外的持仓仍会计入总资产并单独列出，不会被静默剔除。",
         "plan：monthly_dca 每月定投额；new_money 这个月可投的新增结余；",
-        "  dca_code 用哪个指数的估值分位决定定投倍数（如 SH000922 中证红利、SH000300 沪深300）。",
-        "profile：稳健 / 平衡 / 进取；target_cagr 目标年化；max_drawdown 最大可承受回撤（0.18 表示 18%）。",
+        "  dca_code 用哪个指数的估值分位决定定投倍数（如 CSIH30269 红利低波、CSI930955 红利低波100）。",
+        "profile：稳健 / 平衡 / 进取；target_cagr 目标年化；max_drawdown 最大可承受回撤（0.20 表示 20%）。",
     ],
     "profile": "平衡",
     "target_cagr": 0.08,
-    "max_drawdown": 0.18,
-    "plan": {"monthly_dca": 2000, "new_money": 3000, "dca_code": "SH000922"},
+    "max_drawdown": 0.20,
+    "plan": {"monthly_dca": 2000, "new_money": 3000, "dca_code": "CSIH30269"},
     "holdings": [
         {"name": "中短债基金A", "amount": 30000, "bucket": "B"},
         {"name": "货币基金（弹药）", "amount": 10000, "bucket": "A"},
-        {"name": "中证红利基金", "amount": 20000, "bucket": "D"},
-        {"name": "自由现金流基金", "amount": 10000, "bucket": "D"},
-        {"name": "沪深300联接", "amount": 20000, "bucket": "E"},
-        {"name": "纳指100联接", "amount": 10000, "bucket": "E"},
+        {"name": "中证红利低波ETF联接A", "amount": 20000, "bucket": "D"},
+        {"name": "中证红利低波动100ETF联接A", "amount": 10000, "bucket": "D"},
+        {"name": "中证消费指数基金", "amount": 20000, "bucket": "E"},
+        {"name": "中证医药指数基金", "amount": 10000, "bucket": "E"},
     ],
 }
 
@@ -90,10 +93,29 @@ def render(advice: dict) -> str:
     L.append(f"     适合：{pi['fit']}")
     L.append(f"     参考比例：" + "  ".join(
         f"{pf.BUCKET_LABEL[b]} {pi['weights'][b]*100:.0f}%" for b in pf.BUCKETS))
+    L.append(f"     三仓口径：D={pf.BUCKET_DESC['D']}｜B={pf.BUCKET_DESC['B']}｜"
+             f"A={pf.BUCKET_DESC['A']}｜E={pf.BUCKET_DESC['E']}")
     h = pi["hist"]
-    L.append(f"     历史表现（2015-05~2026-11，TWR）：年化 {_pct(h['cagr'],2)}｜"
-             f"最大回撤 {_pct(h['mdd'],2)}｜Sharpe {h['sharpe']:.2f}｜"
-             f"最差10年 {_pct(h['worst_10y'],2)}｜10年窗口达成年化≥8%的占比 {_pct(h['share_8pct'],0)}")
+    hd = pi.get("hist_dyn") or h
+    L.append(f"     历史表现（2013-12~2026-11，12.9 年，TWR，全程可投资）：")
+    L.append(f"       静态不调节：年化 {_pct(h['cagr'],2)}｜最大回撤 {_pct(h['mdd'],2)}"
+             f"（修复 {h.get('repair_m')} 个月、最长水下 {h.get('underwater_m')} 个月）｜"
+             f"Sharpe {h['sharpe']:.2f}｜最差10年 {_pct(h['worst_10y'],2)}｜"
+             f"10年窗口达成年化≥8%的占比 {_pct(h['share_8pct'],0)}")
+    L.append(f"       动态全开(R1~R5)：年化 {_pct(hd['cagr'],2)}｜最大回撤 {_pct(hd['mdd'],2)}"
+             f"（修复 {hd.get('repair_m')} 个月）｜Sharpe {hd['sharpe']:.2f}｜"
+             f"最差10年 {_pct(hd['worst_10y'],2)}｜10年窗口达成年化≥8%的占比 {_pct(hd['share_8pct'],0)}")
+    dyn = pi.get("dynamic_evidence") or {}
+    if dyn:
+        L.append(f"       动态规则的代价：年化多 {dyn['cagr_gain_pp']:+.2f}pp，但换手 "
+                 f"{_pct(dyn['turnover_static'])}→{_pct(dyn['turnover_dyn'])}，Sharpe "
+                 f"{dyn['sharpe_static']:.2f}→{dyn['sharpe_dyn']:.2f}——增量有限、成本明确")
+        rg = dyn.get("rule_gains_pp") or {}
+        if rg:
+            L.append("       单条规则增量（平衡档，W1/EA）：" + "  ".join(
+                f"{k} {v:+.2f}pp/年" for k, v in rg.items()))
+    for c in pi.get("hist_caveats") or []:
+        L.append(f"     ⚠ {c}")
     L.append(f"     注：{pi['hist_note']}")
 
     # --- 持仓与偏离
@@ -110,6 +132,16 @@ def render(advice: dict) -> str:
                  f"参考 {_pct(dev['target']):>7}  {arrow:<16} {act}")
     if d["inferred_items"]:
         L.append(f"     ⚠ 以下持仓的桶是按名称关键词推断的，请核对：{'、'.join(d['inferred_items'])}")
+
+    # --- 口径外持仓（2026-12-24 新增）
+    oos = a.get("out_of_scope") or []
+    if oos:
+        L.append("")
+        L.append("【2b】口径外持仓（仍计入上方总资产与比例，是否替换由你决定）")
+        for o in oos:
+            L.append(f"     · {o['name']}（{_money(o['amount'])}）→ {o['bucket']} 桶：{o['reason']}")
+        if a.get("out_of_scope_note"):
+            L.append(f"     {a['out_of_scope_note']}")
 
     # --- 规则体检
     L.append("")
@@ -176,6 +208,8 @@ def render(advice: dict) -> str:
     L.append(f"     {g['verdict']}")
     L.append(f"     起点敏感性：同一方案不同入场月份，年化在 "
              f"{_pct(g['start_range'][0],2)}~{_pct(g['start_range'][1],2)} 之间")
+    if g.get("reachable_note"):
+        L.append(f"     可达性判定说明：{g['reachable_note']}")
     for o in g["options"]:
         L.append(f"     · {o['name']}：{o['detail']}（依据：{o['evidence']}）")
     if g.get("drawdown_check"):
@@ -194,7 +228,7 @@ def main():
     ap.add_argument("--profile", choices=list(pf.PROFILES), help="覆盖档位：稳健/平衡/进取")
     ap.add_argument("--new-money", type=float, default=None, help="本月可投新增资金（元）")
     ap.add_argument("--monthly-dca", type=float, default=None, help="每月定投额（元）")
-    ap.add_argument("--dca-code", default=None, help="用哪个指数的估值分位决定定投倍数，如 SH000922")
+    ap.add_argument("--dca-code", default=None, help="用哪个指数的估值分位决定定投倍数，如 CSIH30269")
     ap.add_argument("--target-cagr", type=float, default=None, help="目标年化，默认 0.08")
     ap.add_argument("--max-drawdown", type=float, default=None, help="最大可承受回撤，如 0.18")
     ap.add_argument("--bond-min", type=float, default=None, help="你声明的债仓下限，默认 0.10")
