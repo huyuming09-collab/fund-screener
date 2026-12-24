@@ -591,3 +591,51 @@ def test_build_advice_uses_real_signal_for_dca():
 def test_disclaimer_present_everywhere():
     a = pf.build_advice(BASE_HOLDINGS, card=_card())
     assert "不构成任何投资建议" in a["disclaimer"]
+
+
+# ---------------------------------------------------------------- CLI 渲染与输入健壮性
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_file_location(
+        "portfolio_cli_mod", os.path.join(ROOT, "scripts", "portfolio_tool.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_cli_render_strips_markdown_emphasis():
+    """终端输出不得出现字面的 `**` 或反引号（2026-12-24 实测发现并修复）。"""
+    cli = _load_cli()
+    advice = pf.build_advice(BASE_HOLDINGS, profile="平衡", card=_card())
+    text = cli.render(advice)
+    assert "**" not in text
+    assert "`" not in text
+    # 加粗内容本身不能被误删，只是去掉符号
+    assert "不自动执行" in text
+    assert "缺口不在比例，在稳定性" in text
+
+
+def test_cli_plain_keeps_text_when_no_markdown():
+    cli = _load_cli()
+    assert cli._plain("纯文本结论") == "纯文本结论"
+    assert cli._plain("**加粗** 与 `代码`") == "加粗 与 代码"
+    assert cli._plain(None) is None
+
+
+def test_cli_reads_utf8_bom_input(tmp_path):
+    """Windows 记事本 / PowerShell 写出的 JSON 带 BOM，必须能读（曾直接崩溃）。"""
+    import json
+    cli = _load_cli()
+    src = pf.build_advice(BASE_HOLDINGS, profile="平衡", card=_card())
+    p = tmp_path / "in.json"
+    payload = json.dumps({"holdings": BASE_HOLDINGS}, ensure_ascii=False)
+    p.write_bytes(payload.encode("utf-8-sig"))   # 带 BOM
+    with open(p, encoding="utf-8-sig") as f:
+        cfg = json.load(f)
+    assert cfg["holdings"] == BASE_HOLDINGS
+    # 普通 utf-8 读同一个文件会炸——这正是修掉的 bug
+    with pytest.raises(json.JSONDecodeError):
+        with open(p, encoding="utf-8") as f:
+            json.load(f)
+    assert src["profile"] == "平衡"

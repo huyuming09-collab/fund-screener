@@ -78,6 +78,20 @@ def _money(x):
     return f"{float(x):,.0f} 元"
 
 
+def _plain(s: str) -> str:
+    """去掉 Markdown 强调符号。
+
+    advice 里的结论文案是给文档/JSON 用的，带 `**加粗**`；终端里直接打印会看到
+    字面的星号（2026-12-24 实测发现）。渲染成纯文本时统一剥掉。
+    """
+    if not isinstance(s, str):
+        return s
+    out = s.replace("**", "")
+    # 剥掉行内代码反引号，保留内容
+    out = out.replace("`", "")
+    return out
+
+
 def render(advice: dict) -> str:
     L = []
     a = advice
@@ -218,7 +232,7 @@ def render(advice: dict) -> str:
     L.append("")
     L.append("—" * 46)
     L.append(a["disclaimer"])
-    return "\n".join(L)
+    return "\n".join(_plain(x) for x in L)
 
 
 def main():
@@ -251,8 +265,15 @@ def main():
     if not os.path.exists(args.input):
         print(f"找不到输入文件：{args.input}\n先运行：.venv\\Scripts\\python.exe scripts\\portfolio_tool.py --init")
         sys.exit(2)
-    with open(args.input, encoding="utf-8") as f:
-        cfg = json.load(f)
+    # 用 utf-8-sig：Windows 记事本 / PowerShell Set-Content -Encoding UTF8 都会写 BOM，
+    # 用普通 utf-8 读会直接 JSONDecodeError: Unexpected UTF-8 BOM（2026-12-24 实测踩到）
+    try:
+        with open(args.input, encoding="utf-8-sig") as f:
+            cfg = json.load(f)
+    except json.JSONDecodeError as e:
+        print(f"输入文件不是合法 JSON：{args.input}\n原因：{e}\n"
+              f"提示：若刚用记事本改过，请确认没有多余的逗号、引号是英文的。")
+        sys.exit(2)
 
     plan = cfg.get("plan") or {}
     try:
