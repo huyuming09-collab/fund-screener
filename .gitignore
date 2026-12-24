@@ -33,3 +33,5 @@ out.json
 运营/
 data/lixinger_token.txt
 pytest-of-*/
+# 本会话用作 PYTEST_DEBUG_TEMPROOT 的工作区临时目录（绕过 %TEMP% ACL 失败）
+pytest-tmp/
