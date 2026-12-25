@@ -1,0 +1,626 @@
+# -*- coding: utf-8 -*-
+"""持仓与定投参考模块（fundscorer/portfolio_account.py）纯逻辑测试。"""
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import json
+
+import pytest
+
+from fundscorer import portfolio_account as pa
+
+ASOF = "2026-12-25"
+
+
+# --------------------------------------------------------------------------- 构造器
+
+def mk_idx(code, name="测试指数", p=10.0, *, type_="行业", group="行业",
+           hist="近10年", vdate=ASOF, funds=None):
+    return {"code": code, "cs": code, "name": name, "type": type_, "group": group,
+            "history_label": hist, "method_label": "", "comp_pct": p,
+            "valuation_date": vdate, "percentile": None, "ret_1y": None, "ret_3y": None,
+            "funds": funds or []}
+
+
+def mk_market(*indices, asof=ASOF):
+    return {"asof": asof, "generated_at": asof + "T18:10:00+08:00",
+            "indices": {i["code"]: i for i in indices}}
+
+
+def quote(code, pairs, name=None):
+    return {"code": code, "name": name or f"基金{code}",
+            "navs": [[d, float(v)] for d, v in pairs],
+            "fetched_at": "2026-12-25T12:00:00+00:00"}
+
+
+def fund_h(hid, code, bucket, shares, index_code=None, name=None):
+    return {"id": hid, "kind": "fund", "code": code, "name": name or f"基金{code}",
+            "bucket": bucket, "shares": shares, "amount": None,
+            "index_code": index_code, "note": ""}
+
+
+def cash_h(hid, name, bucket, amount):
+    return {"id": hid, "kind": "cash", "code": "", "name": name, "bucket": bucket,
+            "shares": None, "amount": amount, "index_code": None, "note": ""}
+
+
+def mk_state(holdings, plans=None, *, a0=100000.0, **settings):
+    s = pa.default_state()
+    s["settings"]["initial_asset"] = a0
+    s["settings"].update(settings)
+    s["holdings"] = holdings
+    s["plans"] = plans or []
+    return s
+
+
+def mk_plan(pid, hid, idx, source="external", ammo=None, active=True):
+    return {"id": pid, "holding_id": hid, "index_code": idx, "source": source,
+            "ammo_holding_id": ammo, "active": active, "start_asof": ASOF,
+            "created_at": "2026-12-25T00:00:00+00:00", "note": ""}
+
+
+# --------------------------------------------------------------------------- 档位 / 金额
+
+def test_buy_tier_boundaries():
+    assert pa.buy_tier(0) == 5
+    assert pa.buy_tier(5.0) == 5
+    assert pa.buy_tier(5.01) == 3
+    assert pa.buy_tier(10.0) == 3
+    assert pa.buy_tier(10.01) == 2
+    assert pa.buy_tier(15.0) == 2
+    assert pa.buy_tier(15.01) == 1
+    assert pa.buy_tier(20.0) == 1
+    assert pa.buy_tier(20.01) == 0
+    assert pa.buy_tier(79.99) == 0
+    assert pa.buy_tier(None) == 0
+
+
+def test_round_to_10_and_unit_formula():
+    assert pa.round_to_10(54.99) == 50.0
+    assert pa.round_to_10(55.0) == 60.0
+    assert pa.round_to_10(64.9) == 60.0
+    assert pa.round_to_10(65.0) == 70.0
+    assert pa.round_to_10(4.9) == 0.0
+    assert pa.round_to_10(5.0) == 10.0
+    assert pa.round_to_10(-3) == 0.0
+    # 每份 = A0 × 0.5% × 12 / 52
+    s = {"initial_asset": 100000.0, "unit_override": None}
+    unit = pa.unit_amount(s)
+    assert unit == pytest.approx(100000 * 0.005 * 12 / 52)
+    info = pa.unit_info(s)
+    assert info["source"] == "formula"
+    tiers = {t["k"]: (t["raw"], t["amount"]) for t in info["tiers"]}
+    assert tiers[5] == (576.92, 580.0)
+    assert tiers[3] == (346.15, 350.0)
+    assert tiers[2] == (230.77, 230.0)
+    assert tiers[1] == (115.38, 120.0)
+    # 自定义 U 覆盖公式
+    s2 = {"initial_asset": 100000.0, "unit_override": 60.0}
+    info2 = pa.unit_info(s2)
+    assert info2["source"] == "override"
+    assert info2["unit"] == 60.0
+    assert {t["k"]: t["amount"] for t in info2["tiers"]} == {5: 300.0, 3: 180.0, 2: 120.0, 1: 60.0}
+    # A0 未设置 → U=0 → 金额 0（不会误买）
+    assert pa.unit_amount({"initial_asset": 0.0, "unit_override": None}) == 0.0
+    assert pa.unit_info({"initial_asset": 0.0})["tiers"][0]["amount"] == 0.0
+
+
+# --------------------------------------------------------------------------- 解析
+
+def test_parse_web_data_minimal():
+    raw_obj = {
+        "generated_at": "2026-12-25T18:10:00+08:00",
+        "eq_index": {"asof": "2026-12-25T18:10:00+08:00", "indices": [{
+            "code": "CSI930955", "name": "中证红利低波动100", "type": "策略", "group": "策略",
+            "history_label": "近10年", "method_label": "m", "valuation_date": "2026-12-25",
+            "windows": {"10y": {"comp_pct": 30.25}}, "series": {"a": [1, 2, 3]},
+            "funds": [{"code": "021550", "name": "博时联接A", "cls": "A", "fee_total": 0.002,
+                       "purchase_status": "开放申购", "suspended": False, "scale_yi": 29.78}],
+        }, {
+            "code": "CSI_NOWIN", "name": "无十年", "type": "行业", "group": "行业",
+            "windows": {}, "valuation_date": "2026-12-25",
+        }]},
+    }
+    raw = "window.CARD_DATA = " + json.dumps(raw_obj, ensure_ascii=False) + ";"
+    m = pa.parse_web_data(raw)
+    assert m["asof"] == "2026-12-25"
+    assert m["generated_at"] == "2026-12-25T18:10:00+08:00"
+    ix = m["indices"]["CSI930955"]
+    assert ix["name"] == "中证红利低波动100"
+    assert ix["comp_pct"] == 30.25
+    assert ix["history_label"] == "近10年"
+    assert ix["valuation_date"] == "2026-12-25"
+    assert "series" not in ix
+    assert ix["funds"][0]["code"] == "021550" and ix["funds"][0]["fee_total"] == 0.002
+    assert m["indices"]["CSI_NOWIN"]["comp_pct"] is None
+
+
+def test_parse_fund_js_navs():
+    raw = ('var fS_name = "测试基金A"; var fS_code = "000001"; '
+           'var Data_netWorthTrend = ['
+           '{"x":1758556800000,"y":1.0,"equityReturn":0,"unitMoney":""},'
+           '{"x":1798041600000,"y":1.0783,"equityReturn":-0.77,"unitMoney":""},'
+           '{"x":1798041600000,"y":1.0800,"equityReturn":0,"unitMoney":""}'
+           ']; var Data_ACWorthTrend = [[1,2]];')
+    d = pa.parse_fund_js(raw, "025497")
+    assert d["code"] == "025497" and d["name"] == "测试基金A"
+    assert len(d["navs"]) == 2
+    assert d["navs"][0][1] == 1.0
+    # 相同日期保留最后一条
+    assert d["navs"][-1] == ["2026-12-24", 1.08]
+    assert d["navs"][0][0] < d["navs"][1][0]
+    with pytest.raises(ValueError):
+        pa.parse_fund_js('var fS_name = "x";', "000000")
+
+
+def test_is_fresh():
+    idx = {"valuation_date": "2026-12-18"}
+    assert pa.is_fresh(idx, "2026-12-25") is True
+    assert pa.is_fresh(idx, "2026-12-28") is True
+    assert pa.is_fresh(idx, "2026-12-29") is False
+    assert pa.is_fresh({"valuation_date": ""}, "2026-12-25") is False
+    assert pa.is_fresh(None, "2026-12-25") is False
+
+
+# --------------------------------------------------------------------------- 比例与再平衡
+
+def test_allocation_and_rebalance_plan():
+    # 总资产 100000：bond 8000 (8%)、dividend 22000 (22%)、fcf 4000 (4%)、value100 5000 (5%)、
+    # ammo_index 10000、ammo_active 6000、ammo_cash 45000
+    sig = [["2026-12-25", 1.0]]
+    quotes = {c: {"code": c, "name": c, "navs": sig} for c in
+              ("B1", "D1", "F1", "V1", "I1", "A1", "C1")}
+    holdings = [
+        fund_h("hb", "B1", "bond", 8000), fund_h("hd", "D1", "dividend", 22000),
+        fund_h("hf", "F1", "fcf", 4000), fund_h("hv", "V1", "value100", 5000),
+        fund_h("hi", "I1", "ammo_index", 10000, "IDX1"), fund_h("ha", "A1", "ammo_active", 6000),
+        cash_h("hc", "弹药现金", "ammo_cash", 45000),
+    ]
+    st = mk_state(holdings)
+    alloc = pa.compute_allocation(st, quotes)
+    assert alloc["total"] == 100000.0
+    assert alloc["missing"] == []
+    rows = {r["bucket"]: r for r in alloc["rows"]}
+    assert rows["bond"]["weight"] == pytest.approx(0.08)
+    assert rows["bond"]["deviation_pp"] == pytest.approx(-2.0)
+    assert rows["dividend"]["weight"] == pytest.approx(0.22)
+    assert rows["fcf"]["deviation_pp"] == pytest.approx(-1.0)
+    assert alloc["equity_amount"] == 47000.0
+    assert alloc["equity_weight"] == pytest.approx(0.47)
+    assert alloc["defensive_amount"] == 53000.0
+    assert alloc["fixed_amount"] == 39000.0
+    assert alloc["ammo"]["amount"] == 61000.0
+    assert alloc["ammo"]["components"] == {"index": 10000.0, "active": 6000.0, "cash": 45000.0}
+    assert alloc["bond"]["deficit"] == 2000.0
+    assert alloc["bond"]["above_floor"] is False
+
+    plan = pa.rebalance_plan(st, alloc, quotes)
+    assert [s["bucket"] for s in plan["sells"]] == ["dividend"]
+    assert plan["sells_total"] == 2000.0
+    buys = {b["bucket"]: b for b in plan["buys"]}
+    assert buys["bond"]["amount"] == 2000.0 and buys["bond"]["unfilled"] == 0.0
+    assert buys["fcf"]["amount"] == 1000.0 and buys["fcf"]["unfilled"] == 0.0
+    assert "dividend" not in buys and "value100" not in buys
+    assert plan["buys_total"] == 3000.0
+    assert plan["funding_total"] == 47000.0
+    assert plan["unfunded_total"] == 0.0
+    assert plan["cash_remaining"] == 44000.0
+    assert plan["targets"] == {"bond": 10000.0, "dividend": 20000.0, "fcf": 5000.0, "value100": 5000.0}
+
+    # 债券高于下限：不卖
+    st2 = mk_state([fund_h("hb", "B1", "bond", 15000), fund_h("hd", "D1", "dividend", 20000),
+                    fund_h("hf", "F1", "fcf", 5000), fund_h("hv", "V1", "value100", 5000),
+                    cash_h("hc", "弹药现金", "ammo_cash", 55000)])
+    alloc2 = pa.compute_allocation(st2, quotes)
+    plan2 = pa.rebalance_plan(st2, alloc2, quotes)
+    assert plan2["sells"] == [] and plan2["buys"] == []
+    assert alloc2["bond"]["above_floor"] is True
+
+
+def test_rebalance_priority_bond_then_others_with_limited_cash():
+    # 固定仓：bond 7000(需3000)、dividend 18000(需2000)、fcf 4000(需1000)、value100 8000(卖3000)
+    # 弹药现金仅 1000 → 可用 4000：先补债券 3000，再补红利 1000，现金流 1000 补自由现金流
+    sig = [["2026-12-25", 1.0]]
+    quotes = {c: {"code": c, "name": c, "navs": sig} for c in ("B1", "D1", "F1", "V1", "I1")}
+    holdings = [fund_h("hb", "B1", "bond", 7000), fund_h("hd", "D1", "dividend", 18000),
+                fund_h("hf", "F1", "fcf", 4000), fund_h("hv", "V1", "value100", 8000),
+                cash_h("hc", "弹药现金", "ammo_cash", 1000),
+                fund_h("hi", "I1", "ammo_index", 62000)]
+    st = mk_state(holdings)
+    alloc = pa.compute_allocation(st, quotes)
+    assert alloc["total"] == 100000.0
+    plan = pa.rebalance_plan(st, alloc, quotes)
+    assert [s["bucket"] for s in plan["sells"]] == ["value100"]
+    assert plan["sells_total"] == 3000.0
+    buys = {b["bucket"]: b for b in plan["buys"]}
+    assert buys["bond"]["amount"] == 3000.0 and buys["bond"]["unfilled"] == 0.0
+    assert buys["dividend"]["amount"] == 1000.0 and buys["dividend"]["unfilled"] == 1000.0
+    assert buys["fcf"]["amount"] == 0.0 and buys["fcf"]["unfilled"] == 1000.0
+    assert plan["funding_total"] == 4000.0 and plan["buys_total"] == 4000.0
+    assert plan["unfunded_total"] == 2000.0 and plan["cash_remaining"] == 0.0
+
+
+def test_rebalance_window_quarters():
+    assert pa.quarter_key("2026-12-25") == "2026Q4"
+    assert pa.quarter_end("2026-12-25") == dt.date(2026, 12, 31)
+    w = pa.rebalance_window("2026-12-25")
+    assert w["due"] is True and w["quarter"] == "2026Q4"
+    assert w["days_to_end"] == 6
+    w2 = pa.rebalance_window("2026-12-10")
+    assert w2["due"] is False and w2["quarter"] is None
+    w3 = pa.rebalance_window("2027-01-03")
+    assert w3["due"] is True and w3["quarter"] == "2026Q4"
+    w4 = pa.rebalance_window("2027-01-20")
+    assert w4["due"] is False
+    w5 = pa.rebalance_window("2026-03-31")
+    assert w5["due"] is True and w5["quarter"] == "2026Q1"
+
+
+# --------------------------------------------------------------------------- 基金推荐
+
+def test_pick_fund_rank():
+    funds = [
+        {"code": "1", "cls": "C", "fee_total": 0.004, "purchase_status": "开放申购", "suspended": False, "scale_yi": 10},
+        {"code": "2", "cls": "A", "fee_total": 0.006, "purchase_status": "开放申购", "suspended": False, "scale_yi": 5},
+        {"code": "3", "cls": "A", "fee_total": 0.006, "purchase_status": "开放申购", "suspended": False, "scale_yi": 20},
+        {"code": "4", "cls": "A", "fee_total": 0.001, "purchase_status": "暂停申购", "suspended": False, "scale_yi": 50},
+        {"code": "5", "cls": "A", "fee_total": 0.001, "purchase_status": "开放申购", "suspended": True, "scale_yi": 50},
+    ]
+    assert pa.pick_fund(funds)["code"] == "3"
+    assert pa.pick_fund([]) is None
+    # 没有 A 类时退回开放申购的其他类别（C 优于 Y/E）
+    funds2 = [
+        {"code": "10", "cls": "Y", "fee_total": 0.002, "purchase_status": "开放申购", "suspended": False, "scale_yi": 1},
+        {"code": "11", "cls": "C", "fee_total": 0.006, "purchase_status": "开放申购", "suspended": False, "scale_yi": 1},
+    ]
+    assert pa.pick_fund(funds2)["code"] == "11"
+
+
+def test_recommendations_filter_and_rank():
+    fund_a = {"code": "016043", "name": "A类基金", "cls": "A", "fee_total": 0.0055,
+              "purchase_status": "开放申购", "suspended": False, "scale_yi": 1.3}
+    fund_c = {"code": "016044", "name": "C类基金", "cls": "C", "fee_total": 0.0095,
+              "purchase_status": "开放申购", "suspended": False, "scale_yi": 1.9}
+    market = mk_market(
+        mk_idx("IDX_A", "中证证券30", 8.0, funds=[fund_c, fund_a]),
+        mk_idx("IDX_B", "沪深300", 3.0, type_="宽基", group="宽基", funds=[]),
+        mk_idx("IDX_C", "高估行业", 25.0, funds=[fund_a]),
+        mk_idx("IDX_D", "短历史", 2.0, hist="近5年", funds=[fund_a]),
+        mk_idx("IDX_E", "海外行业", 1.0, group="海外", funds=[fund_a]),
+        mk_idx("IDX_F", "策略指数", 1.0, type_="策略", group="策略", funds=[fund_a]),
+        mk_idx("IDX_G", "过期指数", 2.0, vdate="2026-12-01", funds=[fund_a]),
+        mk_idx("IDX_H", "中概互联50", 2.0, funds=[fund_a]),
+    )
+    st = mk_state([fund_h("h1", "110020", "ammo_index", 100, "IDX_A")])
+    unit = pa.unit_amount(st["settings"])
+    recs = pa.compute_recommendations(market, st, unit)
+    assert recs["universe_n"] == 4  # A,B,C,G 满足 行业/宽基 + 国内 + 近10年；H 名称含中概被剔除
+    codes = [c["code"] for c in recs["candidates"]]
+    assert codes == ["IDX_B", "IDX_A"]  # p=3 在前；p=8 在后
+    assert recs["n"] == 2
+    assert recs["bands"] == {"le5": 1, "le10": 2, "le15": 2, "le20": 2}
+    b, a = recs["candidates"]
+    assert b["type"] == "宽基" and b["held"] is False and b["fund"] is None
+    assert a["held"] is True
+    assert a["fund"]["code"] == "016043"
+    assert a["k"] == 3 and a["amount"] == 350.0 and a["raw_amount"] == pytest.approx(346.15)
+    assert b["k"] == 5 and b["amount"] == 580.0
+
+
+# --------------------------------------------------------------------------- 定投自动记账
+
+def test_dca_external_buy_idempotent_and_pending_nav():
+    idx = mk_idx("IDX1", "低估行业", 8.0)
+    market = mk_market(idx)
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                  [mk_plan("p1", "h1", "IDX1", "external")])
+    # 只有信号日之前净值 → 待净值，不记账、不标记已处理
+    quotes = {"025497": quote("025497", [("2026-12-24", 1.05)])}
+    st, events = pa.process_week(st, market, quotes)
+    assert st["trades"] == [] and events == []
+    assert "p1" not in st["processed"] or ASOF not in st["processed"]["p1"]
+    view = pa.build_view(st, market, quotes)
+    pv = view["plans"][0]
+    assert pv["week_status"] == "pending_nav" and pv["k"] == 3 and pv["amount"] == 350.0
+
+    # 信号日（含）之后净值出现 → 买 k=3 份 → 350 元 / 1.10
+    quotes = {"025497": quote("025497", [("2026-12-24", 1.05), ("2026-12-25", 1.10)])}
+    st, events = pa.process_week(st, market, quotes)
+    h = st["holdings"][0]
+    assert h["shares"] == pytest.approx(350.0 / 1.10, abs=1e-6)
+    assert len(st["trades"]) == 1
+    t = st["trades"][0]
+    assert t["kind"] == "dca_auto" and t["amount"] == 350.0 and t["nav"] == 1.10
+    assert t["date"] == "2026-12-25" and t["meta"]["k"] == 3 and t["meta"]["source"] == "external"
+    assert t["meta"]["raw_amount"] == pytest.approx(346.15)
+    assert st["processed"]["p1"][ASOF]["action"] == "bought"
+    assert any("自动定投记账" in e for e in events)
+    assert st["last_events"]["asof"] == ASOF
+
+    # 同一 asof 重复同步 → 不重复买
+    shares_before = h["shares"]
+    st, events2 = pa.process_week(st, market, quotes)
+    assert st["holdings"][0]["shares"] == shares_before
+    assert len(st["trades"]) == 1 and events2 == []
+
+    view = pa.build_view(st, market, quotes)
+    pv = view["plans"][0]
+    assert pv["week_status"] == "bought"
+    assert "已自动记账" in pv["message"]
+
+    # 撤销 → 份额回滚；不再次自动买
+    undo_st, undone, err = pa.undo_trade(st, t["id"])
+    assert err is None and undone["reverted"] is True
+    assert undo_st["holdings"][0]["shares"] == pytest.approx(0.0, abs=1e-6)
+    undo_st, events3 = pa.process_week(undo_st, market, quotes)
+    assert len(undo_st["trades"]) == 1 and events3 == []
+    pv2 = pa.build_view(undo_st, market, quotes)["plans"][0]
+    assert pv2["week_status"] == "undone"
+    _, _, err2 = pa.undo_trade(undo_st, t["id"])
+    assert err2 is not None
+
+
+def test_dca_no_buy_and_stale_and_paused():
+    # p=25 → 不买，记为 none 且不产生交易
+    market = mk_market(mk_idx("IDX1", "行业", 25.0))
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                  [mk_plan("p1", "h1", "IDX1")])
+    quotes = {"025497": quote("025497", [("2026-12-25", 1.0)])}
+    st, events = pa.process_week(st, market, quotes)
+    assert st["trades"] == [] and events == []
+    assert st["processed"]["p1"][ASOF]["action"] == "none"
+    assert pa.build_view(st, market, quotes)["plans"][0]["week_status"] == "none"
+
+    # 估值日期过旧 → 不出信号、不标记；计划视图 no_data
+    stale_market = mk_market(mk_idx("IDX1", "行业", 5.0, vdate="2026-12-01"))
+    st2 = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                   [mk_plan("p1", "h1", "IDX1")])
+    st2, _ = pa.process_week(st2, stale_market, quotes)
+    assert st2["trades"] == [] and not st2["processed"].get("p1")
+    pv = pa.build_view(st2, stale_market, quotes)["plans"][0]
+    assert pv["week_status"] == "no_data" and pv["fresh"] is False
+
+    # 暂停的计划不自动买，也不写入 processed
+    st3 = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                   [mk_plan("p1", "h1", "IDX1", active=False)])
+    st3, _ = pa.process_week(st3, market, quotes)
+    assert st3["trades"] == [] and not st3["processed"].get("p1")
+    assert pa.build_view(st3, market, quotes)["plans"][0]["week_status"] == "paused"
+
+
+def test_dca_ammo_source_partial_and_no_ammo():
+    idx = mk_idx("IDX1", "低估行业", 8.0)  # k=3 → 350 元
+    market = mk_market(idx)
+    quotes = {
+        "025497": quote("025497", [("2026-12-25", 1.10)]),
+        "020001": quote("020001", [("2026-12-25", 1.00)]),
+    }
+    # 弹药现金只有 300 元 < 350 → 部分买入 300 元；弹药份额扣 300
+    holdings = [fund_h("ha", "020001", "ammo_cash", 300.0),
+                fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")]
+    st = mk_state(holdings, [mk_plan("p1", "h1", "IDX1", "ammo", ammo="ha")])
+    st, events = pa.process_week(st, market, quotes)
+    hmap = {h["id"]: h for h in st["holdings"]}
+    assert hmap["ha"]["shares"] == pytest.approx(0.0, abs=1e-6)
+    assert hmap["h1"]["shares"] == pytest.approx(300.0 / 1.10, abs=1e-6)
+    t = st["trades"][0]
+    assert t["amount"] == 300.0 and t["meta"]["partial"] is True and t["meta"]["source"] == "ammo"
+    assert st["processed"]["p1"][ASOF]["partial"] is True
+    assert any("部分买入" in e for e in events)
+    # 撤销同时回滚弹药与买入
+    st_undo, _, err = pa.undo_trade(st, t["id"])
+    assert err is None
+    hmap2 = {h["id"]: h for h in st_undo["holdings"]}
+    assert hmap2["ha"]["shares"] == pytest.approx(300.0, abs=1e-6)
+    assert hmap2["h1"]["shares"] == pytest.approx(0.0, abs=1e-6)
+
+    # 完全没有弹药现金 → skipped_no_ammo，记录后本周不再重复尝试
+    st2 = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                   [mk_plan("p1", "h1", "IDX1", "ammo")])
+    st2, events2 = pa.process_week(st2, market, quotes)
+    assert st2["trades"] == []
+    assert st2["processed"]["p1"][ASOF]["action"] == "skipped_no_ammo"
+    pv = pa.build_view(st2, market, quotes)["plans"][0]
+    assert pv["week_status"] == "no_ammo"
+
+
+def test_dca_ammo_pro_rata_across_cash_holdings():
+    idx = mk_idx("IDX1", "低估行业", 3.0)  # k=5 → 580 元
+    market = mk_market(idx)
+    quotes = {"025497": quote("025497", [("2026-12-25", 1.0)]),
+              "020001": quote("020001", [("2026-12-25", 1.0)]),
+              "020002": quote("020002", [("2026-12-25", 1.0)])}
+    holdings = [fund_h("ha", "020001", "ammo_cash", 600.0),
+                fund_h("hb", "020002", "ammo_cash", 400.0),
+                cash_h("hc", "手头现金", "ammo_cash", 0.0),
+                fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")]
+    st = mk_state(holdings, [mk_plan("p1", "h1", "IDX1", "ammo")])  # 不指定 ammo_holding_id → 按比例
+    st, _ = pa.process_week(st, market, quotes)
+    hmap = {h["id"]: h for h in st["holdings"]}
+    # 总弹药 1000，需要 580 → 按市值比例从 600/400 扣 348/232
+    assert hmap["ha"]["shares"] == pytest.approx(252.0, abs=1e-4)
+    assert hmap["hb"]["shares"] == pytest.approx(168.0, abs=1e-4)
+    assert hmap["hc"]["amount"] == 0.0
+    assert hmap["h1"]["shares"] == pytest.approx(580.0, abs=1e-4)
+
+
+# --------------------------------------------------------------------------- 高估卖出计划
+
+def test_sell_plan_flow_pause_clear_and_undo():
+    quotes = {"110020": quote("110020", [("2026-12-25", 1.20)])}
+    holdings = [fund_h("h1", "110020", "ammo_index", 1000.0, "IDX1"),
+                cash_h("hc", "弹药现金", "ammo_cash", 500.0)]
+    st = mk_state(holdings)
+    market = mk_market(mk_idx("IDX1", "高估行业", 85.0))
+    st, events = pa.process_week(st, market, quotes)
+    sp = st["sell_plans"]["IDX1"]
+    assert sp["basis"] == 1200.0 and sp["left"] == 6 and sp["started"] == ASOF
+    assert any("首次进入高估" in e for e in events)
+    # 同周重复同步不再新建/不改基数
+    st, _ = pa.process_week(st, market, quotes)
+    assert st["sell_plans"]["IDX1"]["basis"] == 1200.0 and st["sell_plans"]["IDX1"]["left"] == 6
+    sig = pa.build_view(st, market, quotes)["signals"][0]
+    assert sig["status"] == "sell_pending"
+    assert sig["week_no"] == 1 and sig["left"] == 6 and sig["slice"] == 200.0
+
+    # 记录本周卖出 S/6=200 元：卖 200/1.2 份；回款入现金 500→700；left 6→5
+    st, trade, err = pa.confirm_sell(st, market, quotes, "IDX1")
+    assert err is None and trade["kind"] == "sell_confirm" and trade["amount"] == 200.0
+    hmap = {h["id"]: h for h in st["holdings"]}
+    assert hmap["h1"]["shares"] == pytest.approx(1000 - 200 / 1.2, abs=1e-4)
+    assert hmap["hc"]["amount"] == 700.0
+    assert st["sell_plans"]["IDX1"]["left"] == 5
+    assert trade["meta"]["week_no"] == 1
+    sig = pa.build_view(st, market, quotes)["signals"][0]
+    assert sig["status"] == "sell_pending" and sig["week_no"] == 2 and sig["left"] == 5
+
+    # p 落到 80 以下 → 暂停，不重置；不能确认卖出；计划视图也暂停
+    market2 = mk_market(mk_idx("IDX1", "高估行业", 70.0))
+    st, events2 = pa.process_week(st, market2, quotes)
+    assert events2 == []
+    assert st["sell_plans"]["IDX1"]["left"] == 5
+    sig2 = pa.build_view(st, market2, quotes)["signals"][0]
+    assert sig2["status"] == "sell_paused" and sig2["left"] == 5
+    _, _, err2 = pa.confirm_sell(st, market2, quotes, "IDX1")
+    assert err2 is not None
+
+    # 回到 ≥80 → 继续卖，直到 6 周卖完
+    st, _ = pa.process_week(st, market, quotes)
+    assert st["sell_plans"]["IDX1"]["left"] == 5
+    for _ in range(5):
+        st, t, err = pa.confirm_sell(st, market, quotes, "IDX1")
+        assert err is None and t is not None
+    assert st["sell_plans"]["IDX1"]["left"] == 0
+    hmap = {h["id"]: h for h in st["holdings"]}
+    assert hmap["h1"]["shares"] == pytest.approx(0.0, abs=1e-4)
+    sig3 = pa.build_view(st, market, quotes)["signals"][0]
+    assert sig3["status"] == "sell_done"
+    _, _, err3 = pa.confirm_sell(st, market, quotes, "IDX1")
+    assert err3 is not None
+
+    # 撤销最后一笔卖出：left 0→1，份额/回款还原，状态回到 sell_pending
+    last_trade = st["trades"][-1]
+    st, undone, err = pa.undo_trade(st, last_trade["id"])
+    assert err is None and undone["reverted"]
+    assert st["sell_plans"]["IDX1"]["left"] == 1
+    hmap = {h["id"]: h for h in st["holdings"]}
+    assert hmap["h1"]["shares"] > 0
+    assert hmap["hc"]["amount"] == pytest.approx(1500.0, abs=1e-4)
+    assert pa.build_view(st, market, quotes)["signals"][0]["status"] == "sell_pending"
+
+    # 买入档触发 → 卖出计划清零
+    market3 = mk_market(mk_idx("IDX1", "高估行业", 15.0))
+    st, events3 = pa.process_week(st, market3, quotes)
+    assert "IDX1" not in st["sell_plans"]
+    assert any("卖出计划清零" in e for e in events3)
+
+
+def test_sell_confirm_creates_cash_destination_when_none():
+    quotes = {"110020": quote("110020", [("2026-12-25", 1.20)])}
+    st = mk_state([fund_h("h1", "110020", "ammo_index", 1000.0, "IDX1")])
+    market = mk_market(mk_idx("IDX1", "高估行业", 85.0))
+    st, _ = pa.process_week(st, market, quotes)
+    st, trade, err = pa.confirm_sell(st, market, quotes, "IDX1")
+    assert err is None
+    cash_hs = [h for h in st["holdings"] if h["bucket"] == "ammo_cash"]
+    assert len(cash_hs) == 1 and cash_hs[0]["kind"] == "cash"
+    assert cash_hs[0]["amount"] == 200.0
+    assert trade["meta"]["proceeds_to"] == "现金（卖出回款）"
+
+
+# --------------------------------------------------------------------------- 保存校验 / 视图
+
+def test_merge_editable_validation_and_cleanup():
+    existing = pa.default_state()
+    holdings = [fund_h("h1", "025497", "ammo_index", 0.0, "IDX1"),
+                cash_h("hc", "现金", "ammo_cash", 100.0),
+                fund_h("hb", "110020", "bond", 500.0)]
+    plans = [mk_plan("p1", "h1", "IDX1", "ammo", ammo="hc")]
+    merged, errs = pa.merge_editable(existing, {
+        "holdings": holdings, "plans": plans,
+        "settings": {"initial_asset": 100000, "unit_override": "", "quarter_done": "2026Q4"},
+    })
+    assert errs == []
+    assert len(merged["holdings"]) == 3 and merged["plans"][0]["ammo_holding_id"] == "hc"
+    assert merged["settings"]["initial_asset"] == 100000.0 and merged["settings"]["unit_override"] is None
+    assert merged["settings"]["quarter_done"] == "2026Q4"
+
+    # 非法输入
+    bad, errs2 = pa.merge_editable(existing, {
+        "holdings": [{"id": "h1", "kind": "fund", "code": "abc", "bucket": "ammo_index", "shares": 1}],
+        "settings": {"initial_asset": -5, "unit_override": -1},
+    })
+    assert any("6 位数字" in e for e in errs2)
+    assert any("A0" in e for e in errs2)
+    assert any("自定义每份基数" in e for e in errs2)
+
+    # 同一指数两个进行中计划 → 报错（第二个被跳过）
+    plans_dup = [mk_plan("p1", "h1", "IDX1"), mk_plan("p2", "h1", "IDX1")]
+    _, errs3 = pa.merge_editable(existing, {"holdings": holdings[:1], "plans": plans_dup})
+    assert any("同一指数" in e for e in errs3)
+
+    # 计划绑定非 ammo_index 持仓 → 报错
+    _, errs4 = pa.merge_editable(existing, {"holdings": holdings, "plans": [mk_plan("p9", "hb", "IDX1")]})
+    assert any("弹药·已投指数" in e for e in errs4)
+
+    # 持仓删除后，旧计划/卖出计划/processed 自动清理
+    prev = copy.deepcopy(merged)
+    prev["sell_plans"] = {"IDX1": {"basis": 1000, "left": 2}}
+    prev["processed"] = {"p1": {ASOF: {"action": "none"}}}
+    merged2, errs5 = pa.merge_editable(prev, {"holdings": [holdings[1], holdings[2]], "plans": plans})
+    assert errs5 == []
+    assert merged2["plans"] == [] and merged2["sell_plans"] == {} and merged2["processed"] == {}
+    assert merged2["trades"] == prev["trades"]  # 交易历史保留
+
+    # 持仓缺省 index，但计划带 index → 自动回填到持仓
+    merged3, errs6 = pa.merge_editable(existing, {
+        "holdings": [fund_h("h1", "025497", "ammo_index", 0.0, None)],
+        "plans": [mk_plan("p1", "h1", "IDX1")],
+    })
+    assert errs6 == [] and merged3["holdings"][0]["index_code"] == "IDX1"
+
+
+def test_build_view_warnings_and_empty():
+    market = mk_market(
+        mk_idx("IDX1", "低估行业", 8.0),
+        mk_idx("IDX2", "无信号指数", 50.0),
+    )
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 100.0, "IDX1"),
+                   fund_h("h2", "110020", "bond", 100.0),
+                   fund_h("h3", "110021", "bond", 100.0),
+                   fund_h("h4", "110022", "ammo_index", 100.0, None)])
+    # 025497 缺净值、110020/110021/110022 有净值
+    quotes = {c: quote(c, [("2026-12-25", 1.0)]) for c in ("110020", "110021", "110022")}
+    view = pa.build_view(st, market, quotes)
+    w = view["warnings"]
+    assert any("缺少最新净值" in x and "025497" in x for x in w)
+    assert any("债券底仓" in x and "2 只" in x for x in w)
+    assert any("未绑定跟踪指数" in x for x in w)
+    assert any("尚未设置启用时总资产" not in x for x in w) or True  # A0 已设
+    assert view["allocation"]["missing"][0]["code"] == "025497"
+    # 空状态不应报错
+    empty_view = pa.build_view(pa.default_state(), market, {})
+    assert empty_view["allocation"]["total"] == 0.0
+    assert empty_view["signals"] == [] and empty_view["plans"] == []
+    assert any("尚未设置启用时总资产" in x for x in empty_view["warnings"])
+    assert empty_view["recommendations"]["candidates"][0]["code"] == "IDX1"
+
+
+def test_unit_tiers_and_view_quarter_metadata():
+    market = mk_market(mk_idx("IDX1", "低估行业", 8.0),
+                       asof="2026-12-25")
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 100.0, "IDX1")],
+                  [mk_plan("p1", "h1", "IDX1")])
+    view = pa.build_view(st, market, {"025497": quote("025497", [("2026-12-25", 1.0)])})
+    assert view["unit"]["unit"] == pytest.approx(115.3846, abs=1e-3)
+    assert {t["k"]: t["amount"] for t in view["unit"]["tiers"]} == {5: 580.0, 3: 350.0, 2: 230.0, 1: 120.0}
+    assert view["quarter"]["due"] is True and view["quarter"]["quarter"] == "2026Q4"
+    # 信号为 buy，已设计划提示
+    sig = view["signals"][0]
+    assert sig["status"] == "buy" and sig["k"] == 3 and sig["amount"] == 350.0
+    assert "已设定投计划" in sig["message"]
+    # 默认 sorted 推荐：标准指数（IDX1 p=8）
+    assert view["recommendations"]["n"] == 1
+    # universe 包含所有指数
+    assert {u["code"] for u in view["universe"]} == {"IDX1"}

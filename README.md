@@ -119,6 +119,7 @@ fundscorer/
   indexfund.py    🟢 活跃：债券指数基金评估与单列「债指」榜。由 config.INDEX["enabled"] 总开关控制（现为 True，
                   v5.12 单列上线、现行 v5.23 久期三档制，见 docs/17）；置 False 时 universe 排除指数型、
                   F10 复判跳过、pipeline 不走指数候选分支；代码与测试均保留，可随时关回
+  portfolio_account.py  🟢 独立本地模块（纯逻辑）：持仓与定投参考——配置比例、周频低估定投、高估 6 周清、季度再平衡、低估推荐（见 docs/50）
   backtest.py     ⚙ 研究脚本：历史回测与因素分析（原 docs/05 已删，证据存 data/backtest_ic*.csv，见 docs/14 §3.3），不接入周更主链
   backtest2.py    ⚙ 研究脚本：目标函数预注册回测（docs/06 不入库，存本机 运营/素材库/方法论/），依赖 backtest.py 的面板，不接入主链
   sources/        外部一次性采集：amac_nonmoney.py（非货规模）、company_scale.py（公司非货规模映射）
@@ -132,9 +133,11 @@ docs/             项目结构约定（00）、评分指南 V5（01）、GitHub 
                   另有三份**不随仓库发布**的深度推演：04 全市场核验、05 因素回测、06 目标函数回测、09 完整版 ——
                   它们存放在本机 `运营/素材库/方法论/`（该目录已 gitignore），完整推演在公众号「班马成长日记」
 web/              周榜网页：index.html（响应式；分类 tab 可切换 中短债/长债/固收+）+ data.js（pipeline 生成）
+                  portfolio.html/.css/.js：持仓与定投参考独立页（scripts/portfolio_module.py 本地服务驱动，不接周更）
                   社媒导出仅**榜单图**：`?export=<pool>&size=xhs|wide`，以及 `?export=all` 全分类工作台
 scripts/          weekly_update_win.cmd → weekly_update.sh（周更 + 自动 git push；Windows 计划任务 FundScreener-Weekly 每周日 19:00 调用）
                   content_digest.py（周更 → 运营素材包：要点/小红书骨架/公众号骨架，**输出仅本地**）
+  portfolio_module.py（本地持仓与定投参考服务，默认 http://127.0.0.1:8765/portfolio.html；见 docs/50）
 .github/workflows/  deploy-pages.yml（push 即把 web/ 部署到 GitHub Pages）
 data/             运行数据（**不入 git**，见 .gitignore）：cache/、nav_full/、metrics_cache.pkl、
                   full_scores.json、screen_report.csv、top20.json、logs/、pipeline_*.log

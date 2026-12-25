@@ -1,0 +1,1622 @@
+# -*- coding: utf-8 -*-
+"""持仓与定投参考模块 · 核心计算（纯逻辑，不做文件/网络 I/O）。
+
+用户 2026-12-25 定档（全部来自用户口述，未经回测的新规则单独标注）：
+- 固定仓：红利低波 20%、自由现金流 5%、国证价值100 5% —— 季度再平衡；
+  债券底仓 10% —— 只保下限、只补不卖（低于 10% 从弹药补，高于不卖）。
+- 其余 60% 为弹药仓（灵活仓，不做比例平衡）：包含 弹药·已投指数、弹药·主动权益、
+  弹药·债券/现金；主动基金算「弹药仓已用」的权益。
+- 弹药·已投指数基金沿用 docs/45 回测规则：
+  p<=5/10/15/20 → 本周买 5/3/2/1 份；p>=80 首次记该指数当前市值 S，
+  之后每周卖 S/6 共 6 周；跌破 80 暂停、不重置；再次触发买入则卖出计划清零。
+- 1 份 U = A0 × 0.5% × 12 / 52（A0 = 启用时总资产，可自定义 U）；
+  每周金额四舍五入到 10 元（10 元一档）。
+- 固定仓（红利低波/自由现金流/国证价值100）不需要估值数据也能执行；
+  同一大类别只保留 1 只基金。
+
+本模块是**研究/记账参考工具**，不改生产评分、权重、阈值与红线。
+"""
+from __future__ import annotations
+
+import calendar
+import copy
+import datetime as _dt
+import json
+import math
+import re
+import uuid
+from typing import Any
+
+# --------------------------------------------------------------------------- 常量
+
+BUCKETS = ("bond", "dividend", "fcf", "value100", "ammo_index", "ammo_active", "ammo_cash")
+
+BUCKET_LABELS = {
+    "bond": "债券底仓",
+    "dividend": "红利低波",
+    "fcf": "自由现金流",
+    "value100": "国证价值100",
+    "ammo_index": "弹药·已投指数",
+    "ammo_active": "弹药·主动权益",
+    "ammo_cash": "弹药·债券/现金",
+}
+
+BUCKET_ROLES = {
+    "bond": "floor",
+    "dividend": "rebalance",
+    "fcf": "rebalance",
+    "value100": "rebalance",
+    "ammo_index": "flex",
+    "ammo_active": "flex",
+    "ammo_cash": "flex",
+}
+
+FIXED_REBALANCE_WEIGHTS = {"dividend": 0.20, "fcf": 0.05, "value100": 0.05}
+BOND_FLOOR_WEIGHT = 0.10
+AMMO_REFERENCE_WEIGHT = 0.60
+FIXED_TOTAL_WEIGHT = 0.40
+
+UNIT_RATIO_PER_YEAR = 0.005          # 每份 = A0 × 0.5% / 年
+WEEKS_PER_YEAR = 52
+UNIT_ROUND = 10.0                    # 10 元一档
+MAX_STALE_DAYS = 10                  # 估值数据超过 10 天不出信号
+SELL_TRIGGER = 80.0
+SELL_WEEKS = 6
+EPS = 1.0                            # 忽略 1 元以内的再平衡零头
+
+_OVERSEAS_NAME_RE = re.compile(r"港|沪港深|恒生|中概|海外|纳斯达克|标普|MSCI|美国|德国|印度|日经|越南|法国|英国")
+
+DISCLAIMER = "历史业绩不代表未来，以上为本地记账与研究参考，不构成投资建议。"
+
+
+# --------------------------------------------------------------------------- 小工具
+
+def now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:10]}"
+
+
+def _as_date(value: Any) -> _dt.date | None:
+    if value is None:
+        return None
+    if isinstance(value, _dt.datetime):
+        return value.date()
+    if isinstance(value, _dt.date):
+        return value
+    s = str(value).strip()[:10]
+    if not s:
+        return None
+    try:
+        return _dt.date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _clean_date(value: Any) -> str:
+    d = _as_date(value)
+    return d.isoformat() if d else ""
+
+
+def _num(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(v) or math.isinf(v):
+        return default
+    return v
+
+
+# --------------------------------------------------------------------------- 数据解析
+
+def parse_web_data(raw: str) -> dict:
+    """解析 web/data.js → {asof, generated_at, indices:{code: {...}}}。
+
+    只保留参考模块需要的字段（不保留 series，内存小）。
+    """
+    i = raw.find("{")
+    j = raw.rfind("}")
+    if i < 0 or j <= i:
+        raise ValueError("data.js 中找不到 JSON 对象")
+    data = json.loads(raw[i:j + 1])
+    eq = data.get("eq_index") or {}
+    asof = _clean_date(eq.get("asof") or data.get("asof"))
+    out: dict[str, dict] = {}
+    for x in eq.get("indices") or []:
+        code = str(x.get("code") or "")
+        if not code:
+            continue
+        windows = x.get("windows") or {}
+        w10 = windows.get("10y") or {}
+        try:
+            comp = float(w10.get("comp_pct")) if w10.get("comp_pct") is not None else None
+        except (TypeError, ValueError):
+            comp = None
+        funds = []
+        for f in x.get("funds") or []:
+            funds.append({
+                "code": f.get("code"),
+                "name": f.get("name"),
+                "cls": f.get("cls"),
+                "fee_total": f.get("fee_total"),
+                "mgmt_fee": f.get("mgmt_fee"),
+                "custody_fee": f.get("custody_fee"),
+                "sales_fee": f.get("sales_fee"),
+                "purchase_fee": f.get("purchase_fee"),
+                "purchase_fee_disc": f.get("purchase_fee_disc"),
+                "scale_yi": f.get("scale_yi"),
+                "company": f.get("company"),
+                "company_scale": f.get("company_scale"),
+                "ret_1y": f.get("ret_1y"),
+                "ret_3y": f.get("ret_3y"),
+                "purchase_status": f.get("purchase_status"),
+                "suspended": f.get("suspended"),
+            })
+        out[code] = {
+            "code": code,
+            "cs": x.get("cs"),
+            "name": x.get("name") or code,
+            "type": x.get("type") or "",
+            "group": x.get("group") or "",
+            "history_label": x.get("history_label") or "",
+            "method_label": x.get("method_label") or "",
+            "comp_pct": comp,
+            "valuation_date": _clean_date(x.get("valuation_date")),
+            "percentile": x.get("percentile"),
+            "ret_1y": x.get("ret_1y"),
+            "ret_3y": x.get("ret_3y"),
+            "funds": funds,
+        }
+    return {"asof": asof, "generated_at": str(data.get("generated_at") or ""), "indices": out}
+
+
+def parse_fund_js(raw: str, code: str) -> dict:
+    """解析天天基金 pingzhongdata → {code, name, navs:[[date, unit_nav], ...]}。
+
+    Data_netWorthTrend[].y 是**单位净值**，x 是毫秒时间戳；equityReturn 是复权日增长率。
+    本模块按「份额 × 单位净值」估值，所以取单位净值。
+    """
+    m = re.search(r"""fS_name\s*=\s*["']([^"']*)["']""", raw)
+    name = m.group(1).strip() if m else ""
+    m = re.search(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", raw, re.S)
+    if not m:
+        raise ValueError(f"{code} 未取到净值序列")
+    arr = json.loads(m.group(1))
+    navs: list[list] = []
+    tz = _dt.timezone(_dt.timedelta(hours=8))
+    for item in arr:
+        try:
+            x = float(item.get("x"))
+            y = float(item.get("y"))
+        except (TypeError, ValueError):
+            continue
+        if x > 1e11:
+            ts = x / 1000.0
+        else:
+            ts = x
+        d = _dt.datetime.fromtimestamp(ts, tz=tz).date().isoformat()
+        if y > 0:
+            navs.append([d, y])
+    # 按日期去重（保留最后一条）
+    dedup: dict[str, float] = {}
+    for d, y in navs:
+        dedup[d] = y
+    navs = [[d, dedup[d]] for d in sorted(dedup)]
+    if not navs:
+        raise ValueError(f"{code} 净值序列为空")
+    return {"code": str(code), "name": name, "navs": navs}
+
+
+def is_fresh(idx: dict | None, asof: str, max_days: int = MAX_STALE_DAYS) -> bool:
+    """指数估值日期是否在 asof 的 max_days 天内。"""
+    if not idx:
+        return False
+    d_asof = _as_date(asof)
+    d_val = _as_date(idx.get("valuation_date"))
+    if not d_asof or not d_val:
+        return False
+    return abs((d_asof - d_val).days) <= max_days
+
+
+# --------------------------------------------------------------------------- 定投基数与档位
+
+def unit_amount(settings: dict | None) -> float:
+    """每份基准 U：优先自定义覆盖，否则 A0 × 0.5% × 12/52。"""
+    s = settings or {}
+    ov = s.get("unit_override")
+    if ov is not None and str(ov).strip() != "":
+        v = _num(ov, 0.0)
+        if v > 0:
+            return v
+    a0 = _num(s.get("initial_asset"), 0.0)
+    if a0 <= 0:
+        return 0.0
+    # 每份 = A0 × 0.5%/月 × 12 个月 ÷ 52 周
+    return a0 * UNIT_RATIO_PER_YEAR * 12 / WEEKS_PER_YEAR
+
+
+def unit_info(settings: dict | None) -> dict:
+    s = settings or {}
+    a0 = _num(s.get("initial_asset"), 0.0)
+    ov = s.get("unit_override")
+    has_ov = ov is not None and str(ov).strip() != "" and _num(ov, 0.0) > 0
+    unit = unit_amount(s)
+    tiers = []
+    for k, label in ((5, "p ≤ 5"), (3, "5 < p ≤ 10"), (2, "10 < p ≤ 15"), (1, "15 < p ≤ 20")):
+        raw = unit * k
+        tiers.append({"k": k, "label": label, "raw": round(raw, 2), "amount": dca_round(raw)})
+    return {
+        "a0": a0,
+        "unit": round(unit, 4),
+        "unit_display": round(unit, 2),
+        "source": "override" if has_ov else "formula",
+        "override": _num(ov, 0.0) if has_ov else None,
+        "formula": "A0 × 0.5% × 12 / 52",
+        "tiers": tiers,
+    }
+
+
+def round_to_10(value: float) -> float:
+    """四舍五入到 10 元（10 元一档）。"""
+    v = _num(value, 0.0)
+    if v <= 0:
+        return 0.0
+    return float(math.floor(v / UNIT_ROUND + 0.5) * UNIT_ROUND)
+
+
+def dca_round(raw: float) -> float:
+    """周定投额：四舍五入到 10 元；A0 极小时圆整为 0 表示本周不买。"""
+    return round_to_10(raw)
+
+
+def buy_tier(p: float | None) -> int:
+    """估值分位 → 本周份数（沿用 docs/45 回测档位）。"""
+    if p is None or isinstance(p, bool):
+        return 0
+    v = _num(p, 999.0)
+    if v <= 5.0:
+        return 5
+    if v <= 10.0:
+        return 3
+    if v <= 15.0:
+        return 2
+    if v <= 20.0:
+        return 1
+    return 0
+
+
+def dca_amount(k: int, unit: float) -> dict:
+    raw = max(0.0, _num(unit, 0.0)) * max(0, int(k))
+    return {"raw": round(raw, 2), "amount": dca_round(raw)}
+
+
+# --------------------------------------------------------------------------- 默认状态
+
+def default_settings() -> dict:
+    return {
+        "initial_asset": 0.0,
+        "unit_override": None,
+        "quarter_done": "",
+        "sell_proceeds_holding_id": None,
+        "nav_ttl_hours": 3,
+    }
+
+
+def default_state() -> dict:
+    return {
+        "version": 1,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "settings": default_settings(),
+        "holdings": [],
+        "plans": [],
+        "sell_plans": {},
+        "processed": {},
+        "trades": [],
+        "last_events": None,
+    }
+
+
+# --------------------------------------------------------------------------- 持仓估值与比例
+
+def is_cash_holding(h: dict) -> bool:
+    return (h.get("kind") == "cash") or (not str(h.get("code") or "").strip())
+
+
+def _latest_nav(quote: dict | None) -> tuple[str | None, float | None]:
+    if not quote:
+        return None, None
+    navs = quote.get("navs") or []
+    if not navs:
+        return None, None
+    d, nav = navs[-1]
+    return str(d), _num(nav, 0.0)
+
+
+def get_exec_nav(quote: dict | None, signal_date: str) -> tuple[str, float] | None:
+    """取信号日（含）之后第一条可用净值：首条 date >= signal_date 的记录。"""
+    if not quote:
+        return None
+    d_sig = _as_date(signal_date)
+    if not d_sig:
+        return None
+    for d, nav in quote.get("navs") or []:
+        dd = _as_date(d)
+        if dd and dd >= d_sig and _num(nav, 0.0) > 0:
+            return str(d), float(nav)
+    return None
+
+
+def holding_value(h: dict, quotes: dict | None) -> float | None:
+    """持仓市值（元）。基金按份额×最新单位净值；缺净值返回 None。现金返回 amount。"""
+    if is_cash_holding(h):
+        return round(_num(h.get("amount"), 0.0), 2)
+    code = str(h.get("code") or "")
+    shares = _num(h.get("shares"), 0.0)
+    q = (quotes or {}).get(code)
+    _, nav = _latest_nav(q)
+    if nav is None or nav <= 0:
+        return 0.0 if abs(shares) < 1e-12 else None
+    return round(shares * nav, 2)
+
+
+def compute_allocation(state: dict, quotes: dict | None) -> dict:
+    """按 7 个桶汇总持仓，给出权重、固定仓目标偏离与权益占比。"""
+    holdings = state.get("holdings") or []
+    bucket_amount = {b: 0.0 for b in BUCKETS}
+    bucket_count = {b: 0 for b in BUCKETS}
+    views: list[dict] = []
+    missing: list[dict] = []
+    for h in holdings:
+        b = h.get("bucket") if h.get("bucket") in bucket_amount else "ammo_cash"
+        val = holding_value(h, quotes)
+        q = None if is_cash_holding(h) else (quotes or {}).get(str(h.get("code") or ""))
+        nd, nav = _latest_nav(q)
+        hv = {
+            "id": h.get("id"),
+            "kind": "cash" if is_cash_holding(h) else "fund",
+            "code": h.get("code") or "",
+            "name": h.get("name") or h.get("code") or "未命名",
+            "bucket": b,
+            "bucket_label": BUCKET_LABELS.get(b, b),
+            "index_code": h.get("index_code"),
+            "shares": h.get("shares") if not is_cash_holding(h) else None,
+            "amount": h.get("amount") if is_cash_holding(h) else None,
+            "value": val,
+            "nav": nav,
+            "nav_date": nd,
+            "note": h.get("note") or "",
+        }
+        views.append(hv)
+        if val is None:
+            missing.append({"id": h.get("id"), "name": hv["name"], "code": hv["code"]})
+            continue
+        bucket_amount[b] += val
+        bucket_count[b] += 1
+
+    total = sum(bucket_amount.values())
+    for hv in views:
+        hv["weight"] = (hv["value"] / total) if (hv["value"] is not None and total > 0) else None
+
+    rows: list[dict] = []
+    for b in BUCKETS:
+        amt = bucket_amount[b]
+        w = (amt / total) if total > 0 else 0.0
+        role = BUCKET_ROLES[b]
+        tw = FIXED_REBALANCE_WEIGHTS.get(b)
+        if b == "bond":
+            tw = BOND_FLOOR_WEIGHT
+        row = {
+            "bucket": b,
+            "label": BUCKET_LABELS[b],
+            "role": role,
+            "amount": round(amt, 2),
+            "weight": w,
+            "count": bucket_count[b],
+            "target_weight": tw,
+            "target_amount": round(tw * total, 2) if tw is not None else None,
+            "deviation_pp": ((w - tw) * 100.0) if (tw is not None and total > 0) else None,
+            "diff_amount": round(amt - tw * total, 2) if (tw is not None and total > 0) else None,
+        }
+        rows.append(row)
+
+    fixed_amt = sum(bucket_amount[b] for b in ("bond", "dividend", "fcf", "value100"))
+    ammo_amount = sum(bucket_amount[b] for b in ("ammo_index", "ammo_active", "ammo_cash"))
+    equity_amount = sum(bucket_amount[b] for b in ("dividend", "fcf", "value100", "ammo_index", "ammo_active"))
+    defensive_amount = sum(bucket_amount[b] for b in ("bond", "ammo_cash"))
+    ammo_row = {
+        "bucket": "ammo",
+        "label": "弹药合计",
+        "role": "flex",
+        "amount": round(ammo_amount, 2),
+        "weight": (ammo_amount / total) if total > 0 else 0.0,
+        "count": sum(bucket_count[b] for b in ("ammo_index", "ammo_active", "ammo_cash")),
+        "target_weight": AMMO_REFERENCE_WEIGHT,
+        "target_amount": None,
+        "deviation_pp": ((ammo_amount / total - AMMO_REFERENCE_WEIGHT) * 100.0) if total > 0 else None,
+        "diff_amount": None,
+        "reference": True,
+        "components": {
+            "index": round(bucket_amount["ammo_index"], 2),
+            "active": round(bucket_amount["ammo_active"], 2),
+            "cash": round(bucket_amount["ammo_cash"], 2),
+        },
+    }
+    bond_short = max(0.0, BOND_FLOOR_WEIGHT * total - bucket_amount["bond"])
+    return {
+        "total": round(total, 2),
+        "holdings": views,
+        "missing": missing,
+        "rows": rows,
+        "ammo": ammo_row,
+        "fixed_amount": round(fixed_amt, 2),
+        "fixed_weight": (fixed_amt / total) if total > 0 else 0.0,
+        "fixed_target_weight": FIXED_TOTAL_WEIGHT,
+        "equity_amount": round(equity_amount, 2),
+        "equity_weight": (equity_amount / total) if total > 0 else 0.0,
+        "defensive_amount": round(defensive_amount, 2),
+        "defensive_weight": (defensive_amount / total) if total > 0 else 0.0,
+        "bond": {
+            "amount": round(bucket_amount["bond"], 2),
+            "weight": (bucket_amount["bond"] / total) if total > 0 else 0.0,
+            "floor": BOND_FLOOR_WEIGHT,
+            "deficit": round(bond_short, 2),
+            "above_floor": bucket_amount["bond"] >= BOND_FLOOR_WEIGHT * total - 0.005 if total > 0 else False,
+        },
+    }
+
+
+# --------------------------------------------------------------------------- 季度再平衡
+
+def quarter_key(d: _dt.date | str) -> str:
+    dd = _as_date(d)
+    if not dd:
+        return ""
+    return f"{dd.year}Q{(dd.month - 1) // 3 + 1}"
+
+
+def quarter_end(d: _dt.date | str) -> _dt.date | None:
+    dd = _as_date(d)
+    if not dd:
+        return None
+    month = ((dd.month - 1) // 3 + 1) * 3
+    return dd.replace(month=month, day=calendar.monthrange(dd.year, month)[1])
+
+
+def quarter_start(d: _dt.date | str) -> _dt.date | None:
+    dd = _as_date(d)
+    if not dd:
+        return None
+    month = ((dd.month - 1) // 3) * 3 + 1
+    return dd.replace(month=month, day=1)
+
+
+def rebalance_window(asof: str) -> dict:
+    """季度再平衡提醒窗口：季末最后 14 天，或新季前 10 天。"""
+    d = _as_date(asof)
+    if not d:
+        return {"due": False, "quarter": None, "note": "无数据日期"}
+    qend = quarter_end(d)
+    if qend and 0 <= (qend - d).days <= 14:
+        return {"due": True, "quarter": quarter_key(d), "days_to_end": (qend - d).days,
+                "window": f"季末窗口（距 {qend.isoformat()} 还有 {(qend - d).days} 天）"}
+    prev_end = quarter_end(d.replace(day=1) - _dt.timedelta(days=1))
+    if prev_end and 0 <= (d - prev_end).days <= 10:
+        return {"due": True, "quarter": quarter_key(prev_end), "days_to_end": -(d - prev_end).days,
+                "window": f"新季窗口（{prev_end.isoformat()} 后第 {(d - prev_end).days} 天）"}
+    nxt = qend.isoformat() if qend else "季末"
+    return {"due": False, "quarter": None, "days_to_end": (qend - d).days if qend else None,
+            "window": f"当前不在再平衡窗口（本季季末 {nxt}）"}
+
+
+def rebalance_plan(state: dict, allocation: dict, quotes: dict | None = None) -> dict:
+    """季度再平衡调仓参考。
+
+    - 红利低波 20% / 自由现金流 5% / 国证价值100 5%：调回目标（超配卖、低配买）。
+    - 债券底仓 10%：只保下限，只补不卖。
+    - 弹药：不参与平衡；弹药·债券/现金 是买入资金来源，固定仓卖出款也回到弹药现金。
+    """
+    total = _num(allocation.get("total"), 0.0)
+    result = {
+        "total": round(total, 2),
+        "rows": [],
+        "sells": [],
+        "buys": [],
+        "cash_available": 0.0,
+        "funding_total": 0.0,
+        "sells_total": 0.0,
+        "buys_total": 0.0,
+        "unfunded_total": 0.0,
+        "cash_remaining": 0.0,
+        "targets": {},
+        "note": "红利低波/自由现金流/国证价值100 季度调回目标；债券底仓只补不卖；弹药不参与平衡。",
+    }
+    if total <= 0:
+        return result
+    amounts = {r["bucket"]: _num(r.get("amount"), 0.0) for r in allocation.get("rows") or []}
+    holdings_by_bucket: dict[str, list] = {b: [] for b in BUCKETS}
+    for h in state.get("holdings") or []:
+        b = h.get("bucket")
+        if b in holdings_by_bucket:
+            holdings_by_bucket[b].append(h)
+
+    targets = {}
+    for b in ("bond", "dividend", "fcf", "value100"):
+        w = BOND_FLOOR_WEIGHT if b == "bond" else FIXED_REBALANCE_WEIGHTS[b]
+        targets[b] = round(w * total, 2)
+    result["targets"] = targets
+
+    sells = []
+    for b in ("dividend", "fcf", "value100"):
+        diff = amounts[b] - targets[b]
+        if diff > EPS:
+            sells.append({"side": "sell", "bucket": b, "label": BUCKET_LABELS[b],
+                          "amount": round(diff, 2), "holding_ids": [h["id"] for h in holdings_by_bucket[b]],
+                          "reason": f"高于目标 {FIXED_REBALANCE_WEIGHTS[b] * 100:.0f}%，调回目标"})
+    sells_total = sum(x["amount"] for x in sells)
+
+    needs = []
+    bond_short = max(0.0, BOND_FLOOR_WEIGHT * total - amounts["bond"])
+    if bond_short > EPS:
+        needs.append({"side": "buy", "bucket": "bond", "label": BUCKET_LABELS["bond"],
+                      "need": round(bond_short, 2), "holding_ids": [h["id"] for h in holdings_by_bucket["bond"]],
+                      "reason": "债券底仓低于 10% 下限，只补不卖"})
+    for b in ("dividend", "fcf", "value100"):
+        short = targets[b] - amounts[b]
+        if short > EPS:
+            needs.append({"side": "buy", "bucket": b, "label": BUCKET_LABELS[b],
+                          "need": round(short, 2), "holding_ids": [h["id"] for h in holdings_by_bucket[b]],
+                          "reason": f"低于目标 {FIXED_REBALANCE_WEIGHTS[b] * 100:.0f}%，补回目标"})
+
+    cash_available = amounts.get("ammo_cash", 0.0)
+    funding = cash_available + sells_total
+    available = funding
+    buys = []
+    for n in needs:
+        paid = min(n["need"], max(0.0, available))
+        available -= paid
+        unfilled = round(n["need"] - paid, 2)
+        buys.append({
+            "side": "buy", "bucket": n["bucket"], "label": n["label"],
+            "amount": round(paid, 2), "unfilled": unfilled,
+            "holding_ids": n["holding_ids"], "reason": n["reason"],
+            "funded": paid > 0,
+        })
+    buys_total = sum(x["amount"] for x in buys)
+    result.update({
+        "sells": sells,
+        "buys": buys,
+        "rows": sells + buys,
+        "cash_available": round(cash_available, 2),
+        "funding_total": round(funding, 2),
+        "sells_total": round(sells_total, 2),
+        "buys_total": round(buys_total, 2),
+        "unfunded_total": round(sum(x["unfilled"] for x in buys), 2),
+        "cash_remaining": round(funding - buys_total, 2),
+    })
+    return result
+
+
+# --------------------------------------------------------------------------- 基金挑选 / 低估推荐
+
+def pick_fund(funds: list | None) -> dict | None:
+    """同一指数只推荐 1 只场外基金：优先 A 类、开放申购、未暂停、总费率低、规模大。"""
+    if not funds:
+        return None
+
+    def key(f: dict) -> tuple:
+        cls = str(f.get("cls") or "").upper()
+        cls_rank = 0 if cls in ("A", "") else (3 if cls in ("Y", "E", "I") else 2)
+        status = f.get("purchase_status")
+        open_rank = 0 if status == "开放申购" else (1 if status in (None, "") else 2)
+        susp = 1 if f.get("suspended") else 0
+        fee = f.get("fee_total")
+        fee_v = _num(fee, 9.0) if fee is not None else 9.0
+        scale = _num(f.get("scale_yi"), 0.0)
+        return (susp, open_rank, cls_rank, fee_v, -scale, str(f.get("code") or ""))
+
+    f = sorted(funds, key=key)[0]
+    return {
+        "code": f.get("code"),
+        "name": f.get("name"),
+        "cls": f.get("cls"),
+        "fee_total": f.get("fee_total"),
+        "mgmt_fee": f.get("mgmt_fee"),
+        "custody_fee": f.get("custody_fee"),
+        "purchase_fee": f.get("purchase_fee"),
+        "purchase_status": f.get("purchase_status"),
+        "suspended": bool(f.get("suspended")),
+        "scale_yi": f.get("scale_yi"),
+        "company": f.get("company"),
+    }
+
+
+def _is_domestic_industry_or_broad(idx: dict) -> bool:
+    if idx.get("type") not in ("宽基", "行业") or idx.get("group") not in ("宽基", "行业"):
+        return False
+    if idx.get("history_label") != "近10年":
+        return False
+    if _OVERSEAS_NAME_RE.search(str(idx.get("name") or "")):
+        return False
+    return True
+
+
+def compute_recommendations(market: dict, state: dict, unit: float) -> dict:
+    """低估行业/宽基推荐：A 股行业+宽基、近10年历史、估值日期新鲜、10年综合分位 ≤20。"""
+    indices = market.get("indices") or {}
+    asof = market.get("asof") or ""
+    universe_n = 0
+    candidates: list[dict] = []
+    # 已经映射到指数的持仓
+    held_codes = {h.get("index_code") for h in state.get("holdings") or [] if h.get("index_code")}
+    for idx in indices.values():
+        if not _is_domestic_industry_or_broad(idx):
+            continue
+        universe_n += 1
+        p = idx.get("comp_pct")
+        if p is None or not is_fresh(idx, asof):
+            continue
+        if _num(p, 999.0) > 20.0:
+            continue
+        k = buy_tier(p)
+        amt = dca_amount(k, unit)
+        fund = pick_fund(idx.get("funds") or [])
+        candidates.append({
+            "code": idx["code"],
+            "name": idx.get("name") or idx["code"],
+            "type": idx.get("type") or "",
+            "group": idx.get("group") or "",
+            "comp_pct": round(_num(p), 2),
+            "valuation_date": idx.get("valuation_date") or "",
+            "history_label": idx.get("history_label") or "",
+            "method_label": idx.get("method_label") or "",
+            "k": k,
+            "raw_amount": amt["raw"],
+            "amount": amt["amount"],
+            "held": idx["code"] in held_codes,
+            "fund": fund,
+        })
+    candidates.sort(key=lambda c: (c["comp_pct"], 0 if c["type"] == "宽基" else 1, c["name"]))
+    for i, c in enumerate(candidates, start=1):
+        c["rank"] = i
+    bands = {
+        "le5": sum(1 for c in candidates if c["comp_pct"] <= 5.0),
+        "le10": sum(1 for c in candidates if c["comp_pct"] <= 10.0),
+        "le15": sum(1 for c in candidates if c["comp_pct"] <= 15.0),
+        "le20": sum(1 for c in candidates if c["comp_pct"] <= 20.0),
+    }
+    return {
+        "criteria": "A股行业+宽基 · 近10年历史 · 估值日期新鲜 · 10年综合分位 ≤ 20；"
+                    "每只指数只列 1 只参考场外基金（优先 A 类/开放申购/低费率）。",
+        "universe_n": universe_n,
+        "n": len(candidates),
+        "bands": bands,
+        "candidates": candidates,
+    }
+
+
+# --------------------------------------------------------------------------- 交易变更
+
+def _apply_changes(state: dict, changes: list[dict]) -> None:
+    hmap = {h.get("id"): h for h in state.get("holdings") or []}
+    for ch in changes:
+        h = hmap.get(ch.get("holding_id"))
+        if h is None:
+            continue
+        if "amount_delta" in ch and ch["amount_delta"] is not None:
+            v = round(_num(h.get("amount"), 0.0) + _num(ch["amount_delta"]), 2)
+            h["amount"] = 0.0 if -0.005 < v < 0 else v
+        if "shares_delta" in ch and ch["shares_delta"] is not None:
+            v = round(_num(h.get("shares"), 0.0) + _num(ch["shares_delta"]), 6)
+            h["shares"] = 0.0 if -0.00001 < v < 0 else v
+
+
+def _bucket_amount(state: dict, quotes: dict | None, bucket: str) -> float:
+    total = 0.0
+    for h in state.get("holdings") or []:
+        if h.get("bucket") != bucket:
+            continue
+        v = holding_value(h, quotes)
+        if v is not None:
+            total += v
+    return total
+
+
+def _plan_ammo_deduction(state: dict, quotes: dict | None, amount: float, preferred_id: str | None) -> list[dict]:
+    """从弹药·债券/现金 持仓里按金额扣款（优先指定持仓，不足按市值比例分摊其余）。"""
+    holdings = [h for h in (state.get("holdings") or []) if h.get("bucket") == "ammo_cash"]
+    vals: dict[str, float] = {}
+    for h in holdings:
+        v = holding_value(h, quotes)
+        if v is None or v <= 0:
+            continue
+        if not is_cash_holding(h):
+            _, nav = _latest_nav((quotes or {}).get(str(h.get("code") or "")))
+            if nav is None or nav <= 0:
+                continue
+        vals[h["id"]] = v
+    if not vals or amount <= 0:
+        return []
+    takes: dict[str, float] = {hid: 0.0 for hid in vals}
+    remaining = amount
+    if preferred_id and preferred_id in vals:
+        take = min(vals[preferred_id], remaining)
+        takes[preferred_id] += take
+        remaining -= take
+    if remaining > 1e-9:
+        pool = [hid for hid in vals if hid != preferred_id] if (preferred_id in vals) else list(vals)
+        pool_total = sum(vals[hid] for hid in pool)
+        if pool_total > 0:
+            for hid in pool:
+                takes[hid] += remaining * vals[hid] / pool_total
+    # 按金额四舍五入，最后一笔补差（不改动超过可用值）
+    changes: list[dict] = []
+    hmap = {h["id"]: h for h in holdings}
+    for hid, take in takes.items():
+        if take <= 1e-9:
+            continue
+        h = hmap[hid]
+        if is_cash_holding(h):
+            changes.append({"holding_id": hid, "amount_delta": -round(take, 2), "kind": "cash"})
+        else:
+            code = str(h.get("code") or "")
+            _, nav = _latest_nav((quotes or {}).get(code))
+            if nav is None or nav <= 0:
+                continue
+            changes.append({
+                "holding_id": hid,
+                "shares_delta": -round(take / nav, 6),
+                "amount": round(take, 2),
+                "code": code,
+                "kind": "fund",
+            })
+    return changes
+
+
+# --------------------------------------------------------------------------- 每周信号 / 自动定投 / 卖出计划
+
+def _buy_trigger_or_sell_trigger_updates(state: dict, market: dict, quotes: dict | None, events: list[str]) -> None:
+    """每次同步：p≤20 清空卖出计划；p≥80 首次建立卖出计划（基数=该指数当前市值）。"""
+    asof = market.get("asof") or ""
+    indices = market.get("indices") or {}
+    sell_plans = state.setdefault("sell_plans", {})
+    holdings = state.get("holdings") or []
+
+    by_index: dict[str, list[dict]] = {}
+    for h in holdings:
+        if h.get("bucket") == "ammo_index" and h.get("index_code"):
+            by_index.setdefault(str(h["index_code"]), []).append(h)
+
+    for code, hs in by_index.items():
+        idx = indices.get(code)
+        if not idx:
+            continue
+        p = idx.get("comp_pct")
+        if p is None or not is_fresh(idx, asof):
+            continue
+        pv = _num(p)
+        if pv <= 20.0:
+            if code in sell_plans:
+                old = sell_plans.pop(code)
+                if int(old.get("left", 0)) > 0:
+                    events.append(f"{idx.get('name', code)} 触发买入档（p={pv:.1f}），卖出计划清零")
+            continue
+        if pv >= SELL_TRIGGER:
+            if code not in sell_plans:
+                vals = [holding_value(h, quotes) for h in hs]
+                if any(v is None for v in vals) or not vals:
+                    continue
+                basis = sum(vals)  # type: ignore[arg-type]
+                if basis <= 0:
+                    continue
+                sell_plans[code] = {
+                    "index_code": code,
+                    "basis": round(basis, 2),
+                    "left": SELL_WEEKS,
+                    "started": asof,
+                    "started_at": now_iso(),
+                    "done_at": None,
+                    "note": "首次 p≥80：记该指数当前市值 S 为基数，之后每周卖 S/6，共 6 周",
+                }
+                events.append(
+                    f"{idx.get('name', code)} 首次进入高估（p={pv:.1f}≥80）：记该指数市值 {basis:.2f} 元为基数，"
+                    f"未来 6 周每周参考卖出 {basis / SELL_WEEKS:.2f} 元"
+                )
+
+
+def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple[dict, list[str]]:
+    """同步一周数据时调用：更新卖出计划状态 + 定投计划自动加仓（每周只记一次，可撤销）。
+
+    幂等：同一数据基准日（market['asof']）下已处理过的计划不会重复记账。
+    """
+    events: list[str] = []
+    if not market or not market.get("asof"):
+        return state, events
+    asof = market["asof"]
+    indices = market.get("indices") or {}
+    state.setdefault("holdings", [])
+    state.setdefault("plans", [])
+    state.setdefault("sell_plans", {})
+    state.setdefault("processed", {})
+    state.setdefault("trades", [])
+    state.setdefault("settings", default_settings())
+    settings = state["settings"]
+
+    _buy_trigger_or_sell_trigger_updates(state, market, quotes, events)
+
+    hmap = {h["id"]: h for h in state["holdings"]}
+    unit = unit_amount(settings)
+    processed = state["processed"]
+
+    for plan in state["plans"]:
+        if not plan.get("active", True):
+            continue
+        pid = str(plan.get("id") or "")
+        if not pid:
+            continue
+        hid = plan.get("holding_id")
+        h = hmap.get(hid)
+        if h is None:
+            continue
+        code = str(plan.get("index_code") or h.get("index_code") or "")
+        idx = indices.get(code)
+        if not idx:
+            continue
+        p = idx.get("comp_pct")
+        if p is None or not is_fresh(idx, asof):
+            continue  # 无数据/过期：不出信号、不标记已处理（数据恢复后还能处理）
+        pv = _num(p)
+        p_proc = processed.setdefault(pid, {})
+        if asof in p_proc:
+            continue
+        k = buy_tier(pv)
+        idx_name = idx.get("name") or code
+        if k == 0:
+            p_proc[asof] = {"action": "none", "k": 0, "p": round(pv, 2), "at": now_iso()}
+            # 不写入 events：未到买入档是常态，避免噪声
+            continue
+        if unit <= 0:
+            continue  # 未设置 A0/U：页面会提示，不标记已处理
+        amt_info = dca_amount(k, unit)
+        amount = float(amt_info["amount"])
+        if amount <= 0:
+            p_proc[asof] = {"action": "rounded_zero", "k": k, "p": round(pv, 2),
+                            "raw": amt_info["raw"], "at": now_iso()}
+            continue
+        source = plan.get("source") if plan.get("source") in ("ammo", "external") else "external"
+        partial = False
+        ammo_changes: list[dict] = []
+        if source == "ammo":
+            cash_total = _bucket_amount(state, quotes, "ammo_cash")
+            if cash_total <= 0:
+                p_proc[asof] = {"action": "skipped_no_ammo", "k": k, "p": round(pv, 2),
+                                "raw": amt_info["raw"], "amount": round(amount, 2), "at": now_iso()}
+                events.append(f"{h.get('name', hid)} 定投计划：弹药·债券/现金 不足，本周（{asof}）未自动买入")
+                continue
+            if amount > cash_total + 1e-9:
+                amount = round(cash_total, 2)
+                partial = True
+            ammo_changes = _plan_ammo_deduction(state, quotes, amount, plan.get("ammo_holding_id"))
+            if not ammo_changes:
+                p_proc[asof] = {"action": "skipped_no_ammo", "k": k, "p": round(pv, 2),
+                                "raw": amt_info["raw"], "amount": round(amount, 2), "at": now_iso()}
+                events.append(f"{h.get('name', hid)} 定投计划：没有可扣款的弹药·债券/现金持仓，本周未自动买入")
+                continue
+        exec_pair = get_exec_nav((quotes or {}).get(str(h.get("code") or "")), asof)
+        if exec_pair is None:
+            continue  # 等信号日（含）之后的第一条净值公布后再记账；下周/重新同步仍可处理
+        nav_date, nav = exec_pair
+        shares_buy = amount / nav
+        changes: list[dict] = [{
+            "holding_id": hid, "shares_delta": round(shares_buy, 6),
+            "amount": round(amount, 2), "code": h.get("code"), "kind": "fund",
+        }]
+        if source == "ammo":
+            changes += ammo_changes
+        _apply_changes(state, changes)
+        tid = new_id("t")
+        trade = {
+            "id": tid,
+            "at": now_iso(),
+            "date": nav_date,
+            "kind": "dca_auto",
+            "amount": round(amount, 2),
+            "nav": nav,
+            "nav_date": nav_date,
+            "description": f"自动定投 · {idx_name} · {k}份",
+            "changes": changes,
+            "meta": {
+                "plan_id": pid,
+                "week": asof,
+                "index_code": code,
+                "k": k,
+                "p": round(pv, 2),
+                "source": source,
+                "raw_amount": amt_info["raw"],
+                "rounded_amount": amt_info["amount"],
+                "partial": partial,
+                "fund_code": h.get("code"),
+                "fund_name": h.get("name"),
+            },
+            "reverted": False,
+            "reverted_at": None,
+        }
+        state["trades"].append(trade)
+        p_proc[asof] = {
+            "action": "bought",
+            "k": k,
+            "p": round(pv, 2),
+            "raw": amt_info["raw"],
+            "amount": round(amount, 2),
+            "trade_id": tid,
+            "nav_date": nav_date,
+            "partial": partial,
+            "at": now_iso(),
+        }
+        part_txt = "（弹药不足，按可用金额部分买入）" if partial else ""
+        src_txt = "弹药·债券/现金" if source == "ammo" else "外部资金"
+        events.append(
+            f"自动定投记账：{h.get('name', hid)} 买入 {amount:.2f} 元（{idx_name} p={pv:.1f}，{k}份，"
+            f"源：{src_txt}）@净值 {nav_date} {nav:.4f}{part_txt}"
+        )
+
+    if events:
+        state["last_events"] = {"at": now_iso(), "asof": asof, "items": events}
+    return state, events
+
+
+def _sell_destination(state: dict, quotes: dict | None) -> tuple[dict, float | None]:
+    """卖出回款入账的弹药现金持仓：优先设置指定，其次第一只有可用净值的 ammo_cash 持仓；都没有则新建手工现金持仓。"""
+    holdings = state.get("holdings") or []
+    cash_hs = [h for h in holdings if h.get("bucket") == "ammo_cash"]
+    sid = (state.get("settings") or {}).get("sell_proceeds_holding_id")
+    ordered = sorted(cash_hs, key=lambda h: (0 if h.get("id") == sid else 1))
+    for h in ordered:
+        if is_cash_holding(h):
+            return h, None
+        _, nav = _latest_nav((quotes or {}).get(str(h.get("code") or "")))
+        if nav is not None and nav > 0:
+            return h, nav
+    new_h = {
+        "id": new_id("h"),
+        "kind": "cash",
+        "code": "",
+        "name": "现金（卖出回款）",
+        "bucket": "ammo_cash",
+        "shares": None,
+        "amount": 0.0,
+        "index_code": None,
+        "note": "卖出回款自动创建",
+    }
+    state.setdefault("holdings", []).append(new_h)
+    return new_h, None
+
+
+def confirm_sell(state: dict, market: dict, quotes: dict | None, index_code: str) -> tuple[dict, dict | None, str | None]:
+    """记录本周执行一次高估卖出（S/6）：按该指数下各持仓当前市值比例卖出，回款入弹药现金。"""
+    idx = (market.get("indices") or {}).get(index_code)
+    if not idx:
+        return state, None, "找不到该指数的估值数据"
+    p = idx.get("comp_pct")
+    asof = market.get("asof") or ""
+    if p is None or not is_fresh(idx, asof):
+        return state, None, "估值数据缺失或过期，不能记录卖出"
+    if _num(p) < SELL_TRIGGER:
+        return state, None, f"当前分位 {_num(p):.1f} 低于 80，卖出已暂停，不记录"
+    sp = (state.get("sell_plans") or {}).get(index_code)
+    if not sp or int(sp.get("left", 0)) <= 0:
+        return state, None, "当前没有进行中的卖出计划（或已卖完 6 周）"
+    hs = [h for h in state.get("holdings") or [] if h.get("bucket") == "ammo_index" and h.get("index_code") == index_code]
+    rows = []
+    for h in hs:
+        q = (quotes or {}).get(str(h.get("code") or ""))
+        nd, nav = _latest_nav(q)
+        sh = _num(h.get("shares"), 0.0)
+        if nav is None or nav <= 0:
+            if sh > 1e-12:
+                return state, None, f"{h.get('name') or h.get('code')} 缺少最新净值，不能记录卖出"
+            continue
+        val = sh * nav
+        if val <= 0:
+            continue
+        rows.append((h, nav, nd, val))
+    total_val = sum(r[3] for r in rows)
+    if total_val <= 0:
+        return state, None, "该指数下没有可卖出的持仓"
+    slice_amt = round(min(_num(sp.get("basis"), 0.0) / SELL_WEEKS, total_val), 2)
+    if slice_amt <= 0:
+        return state, None, "卖出基数无效，无法计算本周卖出额"
+
+    changes: list[dict] = []
+    details = []
+    for h, nav, nd, val in rows:
+        part = slice_amt * val / total_val
+        sd = -round(part / nav, 6)
+        changes.append({"holding_id": h["id"], "shares_delta": sd, "amount": round(part, 2),
+                        "code": h.get("code"), "kind": "fund"})
+        details.append({"holding_id": h["id"], "code": h.get("code"), "name": h.get("name"),
+                        "amount": round(part, 2), "shares_delta": sd, "nav": nav, "nav_date": nd})
+    dest, dest_nav = _sell_destination(state, quotes)
+    if is_cash_holding(dest):
+        changes.append({"holding_id": dest["id"], "amount_delta": round(slice_amt, 2), "kind": "cash"})
+        dest_desc = dest.get("name")
+    else:
+        if dest_nav is None or dest_nav <= 0:
+            return state, None, "回款目标持仓缺少净值"
+        changes.append({"holding_id": dest["id"], "shares_delta": round(slice_amt / dest_nav, 6),
+                        "amount": round(slice_amt, 2), "code": dest.get("code"), "kind": "fund"})
+        dest_desc = f"{dest.get('name')}（按净值 {dest_nav:.4f} 折算份额）"
+    _apply_changes(state, changes)
+    sp["left"] = int(sp.get("left", 0)) - 1
+    sp["last_sell"] = {"at": now_iso(), "asof": asof, "amount": round(slice_amt, 2),
+                       "week_no": SELL_WEEKS - int(sp["left"])}
+    if sp["left"] <= 0:
+        sp["done_at"] = now_iso()
+    tid = new_id("t")
+    week_no = SELL_WEEKS - int(sp["left"])  # 1..6
+    trade = {
+        "id": tid,
+        "at": now_iso(),
+        "date": max([d for _, _, d, _ in rows if d] or [asof]),
+        "kind": "sell_confirm",
+        "amount": round(slice_amt, 2),
+        "nav": None,
+        "nav_date": None,
+        "description": f"高估卖出 · {idx.get('name', index_code)} · 第 {week_no}/{SELL_WEEKS} 周",
+        "details": details,
+        "changes": changes,
+        "meta": {
+            "index_code": index_code,
+            "index_name": idx.get("name") or index_code,
+            "week": asof,
+            "week_no": week_no,
+            "slice": round(slice_amt, 2),
+            "basis": sp.get("basis"),
+            "p": round(_num(p), 2),
+            "proceeds_to": dest_desc,
+        },
+        "reverted": False,
+        "reverted_at": None,
+    }
+    state["trades"].append(trade)
+    return state, trade, None
+
+
+def undo_trade(state: dict, trade_id: str) -> tuple[dict, dict | None, str | None]:
+    """撤销一笔交易（自动定投或高估卖出确认）：反向变更持仓；已处理周不回滚，不会再次自动买入。"""
+    trades = state.get("trades") or []
+    trade = next((t for t in trades if t.get("id") == trade_id), None)
+    if trade is None:
+        return state, None, "找不到该交易记录"
+    if trade.get("reverted"):
+        return state, None, "该交易已撤销"
+    inverse = []
+    for ch in trade.get("changes") or []:
+        inv = {"holding_id": ch.get("holding_id")}
+        if "shares_delta" in ch:
+            inv["shares_delta"] = -_num(ch.get("shares_delta"), 0.0)
+        if "amount_delta" in ch:
+            inv["amount_delta"] = -_num(ch.get("amount_delta"), 0.0)
+        inverse.append(inv)
+    _apply_changes(state, inverse)
+    meta = trade.get("meta") or {}
+    idx_code = meta.get("index_code")
+    if trade.get("kind") == "sell_confirm" and idx_code:
+        sp = (state.get("sell_plans") or {}).get(idx_code)
+        if sp and int(sp.get("left", 0)) < SELL_WEEKS:
+            sp["left"] = int(sp.get("left", 0)) + 1
+            sp["done_at"] = None
+    trade["reverted"] = True
+    trade["reverted_at"] = now_iso()
+    return state, trade, None
+
+
+# --------------------------------------------------------------------------- 汇总视图
+
+def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
+                      unit: float, alloc_views: list[dict]) -> dict:
+    idx = (market.get("indices") or {}).get(code)
+    asof = market.get("asof") or ""
+    hs = [h for h in state.get("holdings") or [] if h.get("bucket") == "ammo_index" and h.get("index_code") == code]
+    held = []
+    for h in hs:
+        hv = next((v for v in alloc_views if v.get("id") == h.get("id")), None)
+        if hv is None:
+            v = holding_value(h, quotes)
+            hv = {"id": h.get("id"), "name": h.get("name"), "code": h.get("code"), "value": v,
+                  "shares": h.get("shares"), "nav": None, "nav_date": None}
+        held.append({"holding_id": hv.get("id"), "name": hv.get("name"), "code": hv.get("code"),
+                     "value": hv.get("value"), "shares": hv.get("shares"),
+                     "nav": hv.get("nav"), "nav_date": hv.get("nav_date")})
+    group_value = sum((x["value"] for x in held if x["value"] is not None), 0.0)
+    out = {
+        "index_code": code,
+        "index_name": (idx or {}).get("name") or code,
+        "type": (idx or {}).get("type") or "",
+        "valuation_date": (idx or {}).get("valuation_date") or "",
+        "comp_pct": (idx or {}).get("comp_pct"),
+        "fresh": is_fresh(idx, asof) if idx else False,
+        "group_value": round(group_value, 2),
+        "holdings": held,
+        "status": "no_data",
+        "status_label": "无数据",
+        "message": "估值数据缺失或过期，本周不出信号。",
+        "k": 0,
+        "raw_amount": 0.0,
+        "amount": 0.0,
+        "has_plan": any(p.get("active", True) and p.get("index_code") == code for p in state.get("plans") or []),
+    }
+    if not idx:
+        return out
+    p = idx.get("comp_pct")
+    if p is None:
+        out["message"] = "该指数没有 10 年综合估值分位，本周不出信号。"
+        return out
+    pv = _num(p)
+    if not is_fresh(idx, asof):
+        out["status"] = "stale"
+        out["status_label"] = "数据过期"
+        out["message"] = f"估值日期 {idx.get('valuation_date') or '—'} 已超过 {MAX_STALE_DAYS} 天，本周不出信号。"
+        return out
+    if pv <= 20.0:
+        k = buy_tier(pv)
+        amt = dca_amount(k, unit)
+        out.update({
+            "status": "buy", "status_label": "低估·可买",
+            "k": k, "raw_amount": amt["raw"], "amount": amt["amount"],
+        })
+        if out["has_plan"]:
+            out["message"] = (f"p={pv:.1f} ≤20：本周参考买入 {k} 份 ≈ {amt['amount']:.0f} 元（{amt['raw']:.2f} 元圆整）；"
+                              f"已设定投计划，由上方自动记账。")
+        else:
+            out["message"] = (f"p={pv:.1f} ≤20：本周参考买入 {k} 份 ≈ {amt['amount']:.0f} 元"
+                              f"（{amt['raw']:.2f} 元圆整）；还没有定投计划，可新建计划或手动买入。")
+        return out
+    if pv >= SELL_TRIGGER:
+        sp = (state.get("sell_plans") or {}).get(code)
+        if sp and int(sp.get("left", 0)) > 0:
+            left = int(sp["left"])
+            week_no = SELL_WEEKS - left + 1
+            basis = _num(sp.get("basis"), 0.0)
+            sl = round(basis / SELL_WEEKS, 2)
+            out.update({
+                "status": "sell_pending", "status_label": "高估·卖出",
+                "left": left, "week_no": week_no, "basis": round(basis, 2), "slice": sl,
+                "message": (f"p={pv:.1f} ≥80：卖出计划第 {week_no}/{SELL_WEEKS} 周，本周参考卖出 {sl:.2f} 元"
+                            f"（基数 S={basis:.2f}，每周 S/6）。点「记录本周已卖」入账。"),
+            })
+        elif sp and int(sp.get("left", 0)) == 0:
+            out.update({
+                "status": "sell_done", "status_label": "已卖完 6 周",
+                "left": 0, "basis": round(_num(sp.get("basis"), 0.0), 2),
+                "message": (f"p={pv:.1f} ≥80：6 周卖出计划已执行完；当前该指数持仓市值还剩 {group_value:.2f} 元"
+                            f"（价格波动/取整所致），可手动调整或继续观察。"),
+            })
+        else:
+            out.update({
+                "status": "sell_start", "status_label": "高估·待建计划",
+                "message": f"p={pv:.1f} ≥80：下次同步将首次建立 6 周卖出计划（记当前市值 S 为基数）。",
+            })
+        return out
+    sp = (state.get("sell_plans") or {}).get(code)
+    if sp and int(sp.get("left", 0)) > 0:
+        left = int(sp["left"])
+        out.update({
+            "status": "sell_paused", "status_label": "暂停卖出",
+            "left": left, "basis": round(_num(sp.get("basis"), 0.0), 2),
+            "slice": round(_num(sp.get("basis"), 0.0) / SELL_WEEKS, 2),
+            "message": (f"p={pv:.1f} 已回落到 80 以下：卖出暂停，剩余 {left} 次，不重置；"
+                        f"再回到 ≥80 时继续每周卖 S/6。"),
+        })
+        return out
+    if sp and int(sp.get("left", 0)) == 0:
+        out.update({"status": "sell_done", "status_label": "已卖完 6 周",
+                    "message": f"p={pv:.1f}：6 周卖出计划已完成，当前持仓市值 {group_value:.2f} 元。"})
+        return out
+    out.update({
+        "status": "hold", "status_label": "持有不动",
+        "message": f"p={pv:.1f} 在 20–80 之间：未到买入档，也未触发高估，持有不动。",
+    })
+    return out
+
+
+def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit: float) -> dict:
+    asof = market.get("asof") or ""
+    indices = market.get("indices") or {}
+    holdings = state.get("holdings") or []
+    h = next((x for x in holdings if x.get("id") == plan.get("holding_id")), None)
+    code = str(plan.get("index_code") or (h or {}).get("index_code") or "")
+    idx = indices.get(code)
+    p = (idx or {}).get("comp_pct")
+    fresh = bool(idx) and p is not None and is_fresh(idx, asof)
+    k = buy_tier(_num(p)) if fresh else 0
+    amt = dca_amount(k, unit) if fresh else {"raw": 0.0, "amount": 0.0}
+    detail = ((state.get("processed") or {}).get(str(plan.get("id"))) or {}).get(asof)
+    trade = None
+    reverted = False
+    if detail and detail.get("trade_id"):
+        trade = next((t for t in state.get("trades") or [] if t.get("id") == detail["trade_id"]), None)
+        reverted = bool(trade and trade.get("reverted"))
+    out = {
+        "id": plan.get("id"),
+        "holding_id": plan.get("holding_id"),
+        "fund_name": (h or {}).get("name") or "（持仓已删除）",
+        "fund_code": (h or {}).get("code") or "",
+        "index_code": code,
+        "index_name": (idx or {}).get("name") or code or "未绑定",
+        "p": round(_num(p), 2) if p is not None else None,
+        "valuation_date": (idx or {}).get("valuation_date") or "",
+        "fresh": fresh,
+        "k": k,
+        "raw_amount": amt["raw"],
+        "amount": amt["amount"],
+        "unit": round(unit, 2),
+        "source": plan.get("source") if plan.get("source") in ("ammo", "external") else "external",
+        "ammo_holding_id": plan.get("ammo_holding_id"),
+        "active": bool(plan.get("active", True)),
+        "start_asof": plan.get("start_asof") or "",
+        "week": asof,
+        "processed": detail,
+        "week_status": "",
+        "week_label": "",
+        "message": "",
+    }
+    if not out["active"]:
+        out["week_status"] = "paused"
+        out["week_label"] = "已暂停"
+        out["message"] = "计划已暂停；启用后才会自动检查/记账。"
+        return out
+    if not idx:
+        out["week_status"] = "no_data"
+        out["week_label"] = "无指数数据"
+        out["message"] = f"估值库中没有指数 {code or '（未绑定）'} 的数据，无法出信号。"
+        return out
+    if p is None or not fresh:
+        out["week_status"] = "no_data"
+        out["week_label"] = "数据缺失/过期"
+        out["message"] = f"估值日期 {(idx or {}).get('valuation_date') or '—'} 过期或无分位，本周不出信号。"
+        return out
+    if detail:
+        act = detail.get("action")
+        if act == "bought":
+            if reverted:
+                out["week_status"] = "undone"
+                out["week_label"] = "已撤销"
+                out["message"] = (f"本周（{asof}）原本已自动记账买入 {detail.get('amount', 0):.2f} 元"
+                                  f"（{detail.get('k')}份），后被撤销，不会再次自动买入。")
+            else:
+                out["week_status"] = "bought"
+                out["week_label"] = "已自动记账"
+                out["message"] = (f"本周（{asof}）已自动记账：买入 {detail.get('amount', 0):.2f} 元"
+                                  f"（{detail.get('k')} 份，p={detail.get('p')}）@净值日 {detail.get('nav_date')}。")
+        elif act == "none":
+            out["week_status"] = "none"
+            out["week_label"] = "不买"
+            out["message"] = f"本周（{asof}）p={detail.get('p')} 不在买入档（>20），不买。"
+        elif act == "skipped_no_ammo":
+            out["week_status"] = "no_ammo"
+            out["week_label"] = "弹药不足未买"
+            out["message"] = (f"本周（{asof}）触发 {detail.get('k')} 份买入（约 {detail.get('amount', 0):.2f} 元），"
+                              f"但弹药·债券/现金不足，未自动买入。")
+        elif act == "rounded_zero":
+            out["week_status"] = "rounded_zero"
+            out["week_label"] = "金额圆整为 0"
+            out["message"] = f"本周原始金额 {detail.get('raw')} 元四舍五入到 10 元后为 0，本周不买。"
+        else:
+            out["week_status"] = "other"
+            out["week_label"] = "已处理"
+            out["message"] = str(detail)
+        return out
+    if k == 0:
+        out["week_status"] = "none"
+        out["week_label"] = "不买"
+        out["message"] = f"p={_num(p):.1f} 不在买入档（>20），不买。"
+        return out
+    if out["source"] == "ammo" and _bucket_amount(state, quotes, "ammo_cash") <= 0:
+        out["week_status"] = "no_ammo"
+        out["week_label"] = "弹药不足"
+        out["message"] = "本周触发买入但弹药·债券/现金不足，待补足后下次同步再试。"
+        return out
+    exec_pair = get_exec_nav((quotes or {}).get(str(out["fund_code"])), asof)
+    if exec_pair is None:
+        out["week_status"] = "pending_nav"
+        out["week_label"] = "待净值"
+        out["message"] = (f"本周（{asof}）触发 {k} 份 ≈ {amt['amount']:.0f} 元，等待信号日（含）之后的基金净值公布后自动记账。")
+    else:
+        out["week_status"] = "pending"
+        out["week_label"] = "待记账"
+        out["message"] = f"本周触发 {k} 份 ≈ {amt['amount']:.0f} 元，下次同步会自动记账。"
+    return out
+
+
+def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
+    """生成页面所需全部视图（不改 state）。"""
+    market = market or {"asof": "", "indices": {}, "generated_at": ""}
+    asof = market.get("asof") or ""
+    indices = market.get("indices") or {}
+    settings = state.get("settings") or default_settings()
+    uinfo = unit_info(settings)
+    unit = float(uinfo["unit"])
+    allocation = compute_allocation(state, quotes)
+    rebal = rebalance_plan(state, allocation, quotes)
+    qwin = rebalance_window(asof)
+
+    warnings: list[str] = []
+    # 缺净值
+    for m in allocation.get("missing") or []:
+        warnings.append(f"缺少最新净值，暂未计入总资产：{m.get('name')}（{m.get('code')}）")
+    # 同一大类多只
+    by_bucket: dict[str, list] = {b: [] for b in BUCKETS}
+    for h in state.get("holdings") or []:
+        if h.get("bucket") in by_bucket:
+            by_bucket[h["bucket"]].append(h)
+    for b in ("dividend", "fcf", "value100", "bond", "ammo_active"):
+        if len(by_bucket[b]) > 1:
+            warnings.append(f"「{BUCKET_LABELS[b]}」现持有 {len(by_bucket[b])} 只基金；同一类只保留 1 只即可，请自行合并/删除。")
+    # 同指数多只 / 未绑定指数
+    by_index: dict[str, list] = {}
+    for h in by_bucket["ammo_index"]:
+        ic = h.get("index_code")
+        if not ic:
+            warnings.append(f"{h.get('name')}（{h.get('code')}）在「弹药·已投指数」但未绑定跟踪指数，无法给买卖信号。")
+        else:
+            by_index.setdefault(str(ic), []).append(h)
+    for ic, hs in by_index.items():
+        if len(hs) > 1:
+            names = "、".join(f"{h.get('name')}({h.get('code')})" for h in hs)
+            warnings.append(f"同一指数 {ic} 下持有多只基金：{names}；信号按该指数合计计算，建议同一指数只保留 1 只。")
+    if unit <= 0:
+        warnings.append("尚未设置启用时总资产 A0（或自定义每份基数 U），定投金额暂时无法计算。")
+    if not asof:
+        warnings.append("未读到估值数据（web/data.js 缺失或格式异常）。")
+    # 同一指数重复 active 计划（理论上保存校验会拦住）
+    active_by_idx: dict[str, int] = {}
+    for p in state.get("plans") or []:
+        if p.get("active", True):
+            active_by_idx[str(p.get("index_code"))] = active_by_idx.get(str(p.get("index_code")), 0) + 1
+    for ic, cnt in active_by_idx.items():
+        if cnt > 1:
+            warnings.append(f"同一指数 {ic} 有 {cnt} 个进行中的定投计划，会重复按份买入；建议只保留 1 个。")
+
+    # 信号：持仓里的指数 + 卖出计划里的指数 + 计划里的指数
+    codes: set[str] = set()
+    for h in by_bucket["ammo_index"]:
+        if h.get("index_code"):
+            codes.add(str(h["index_code"]))
+    for p in state.get("plans") or []:
+        if p.get("index_code"):
+            codes.add(str(p["index_code"]))
+    for c in (state.get("sell_plans") or {}):
+        codes.add(str(c))
+    signals = []
+    for code in codes:
+        s = _signal_for_index(state, market, quotes, code, unit, allocation["holdings"])
+        signals.append(s)
+    signals.sort(key=lambda s: (
+        0 if s["status"] in ("buy", "sell_pending", "sell_paused", "sell_start", "hold") else 1,
+        _num(s.get("comp_pct"), 999) if s.get("comp_pct") is not None else 999,
+        s.get("index_name") or "",
+    ))
+
+    plan_views = [_plan_view(p, state, market, quotes, unit) for p in state.get("plans") or []]
+    recs = compute_recommendations(market, state, unit)
+    universe = [{
+        "code": idx["code"], "name": idx.get("name") or idx["code"],
+        "type": idx.get("type") or "", "group": idx.get("group") or "",
+        "comp_pct": idx.get("comp_pct"), "history_label": idx.get("history_label") or "",
+        "valuation_date": idx.get("valuation_date") or "",
+    } for idx in indices.values()]
+    universe.sort(key=lambda x: (x["type"] or "", x["name"]))
+
+    trades = list(reversed((state.get("trades") or [])[-100:]))
+    return {
+        "data": {
+            "asof": asof,
+            "generated_at": market.get("generated_at") or "",
+            "n_indices": len(indices),
+        },
+        "disclaimer": DISCLAIMER,
+        "unit": uinfo,
+        "allocation": allocation,
+        "rebalance": rebal,
+        "quarter": qwin,
+        "warnings": warnings,
+        "signals": signals,
+        "plans": plan_views,
+        "recommendations": recs,
+        "universe": universe,
+        "trades": trades,
+        "sell_plans": state.get("sell_plans") or {},
+        "last_events": state.get("last_events"),
+        "buckets": [{"bucket": b, "label": BUCKET_LABELS[b], "role": BUCKET_ROLES[b]} for b in BUCKETS],
+        "settings": settings,
+    }
+
+
+# --------------------------------------------------------------------------- 保存前的归一化/校验
+
+def _clean_holdings(raw_items: list) -> tuple[list[dict], list[str]]:
+    out: list[dict] = []
+    errs: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            errs.append("持仓数据格式错误")
+            continue
+        hid = str(item.get("id") or new_id("h"))
+        if hid in seen:
+            errs.append(f"持仓 id 重复：{hid}")
+            continue
+        seen.add(hid)
+        bucket = item.get("bucket")
+        if bucket not in BUCKETS:
+            errs.append(f"未知分类：{bucket}")
+            continue
+        kind = item.get("kind") or ("cash" if not str(item.get("code") or "").strip() else "fund")
+        if kind == "cash":
+            name = str(item.get("name") or "现金/手工金额").strip()[:60] or "现金/手工金额"
+            amount = _num(item.get("amount"), 0.0)
+            if amount < 0:
+                errs.append(f"「{name}」金额不能为负")
+                continue
+            out.append({
+                "id": hid, "kind": "cash", "code": "", "name": name, "bucket": bucket,
+                "shares": None, "amount": round(amount, 2), "index_code": None,
+                "note": str(item.get("note") or "")[:200],
+            })
+        else:
+            code = str(item.get("code") or "").strip()
+            if not re.fullmatch(r"\d{6}", code):
+                errs.append(f"基金代码需为 6 位数字：{code or '（空）'}")
+                continue
+            shares = _num(item.get("shares"), 0.0)
+            if shares < 0:
+                errs.append(f"基金 {code} 份额不能为负")
+                continue
+            name = str(item.get("name") or "").strip()[:80] or code
+            ic = item.get("index_code") if bucket == "ammo_index" else None
+            ic = str(ic).strip() if ic else None
+            out.append({
+                "id": hid, "kind": "fund", "code": code, "name": name, "bucket": bucket,
+                "shares": round(shares, 6), "amount": None, "index_code": ic or None,
+                "note": str(item.get("note") or "")[:200],
+            })
+    return out, errs
+
+
+def _clean_plans(raw_items: list, holdings: list[dict]) -> tuple[list[dict], list[str]]:
+    hmap = {h["id"]: h for h in holdings}
+    out: list[dict] = []
+    errs: list[str] = []
+    seen_active_idx: set[str] = set()
+    seen_ids: set[str] = set()
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            errs.append("定投计划数据格式错误")
+            continue
+        pid = str(item.get("id") or new_id("p"))
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        h = hmap.get(item.get("holding_id"))
+        if h is None:
+            continue  # 持仓被删 → 静默清理该计划
+        if h.get("bucket") != "ammo_index":
+            errs.append(f"定投计划只能绑定「弹药·已投指数」持仓：{h.get('name')}")
+            continue
+        ic = str(item.get("index_code") or h.get("index_code") or "").strip()
+        if not ic:
+            errs.append(f"定投计划需要绑定跟踪指数：{h.get('name')}")
+            continue
+        if h.get("index_code") and h.get("index_code") != ic:
+            errs.append(f"计划指数 {ic} 与持仓绑定指数 {h.get('index_code')} 不一致，请先修改持仓的跟踪指数")
+            continue
+        active = bool(item.get("active", True))
+        if active:
+            if ic in seen_active_idx:
+                errs.append(f"同一指数 {ic} 只能有一个进行中的定投计划；请先暂停/删除重复计划")
+                continue
+            seen_active_idx.add(ic)
+        h["index_code"] = ic
+        source = item.get("source") if item.get("source") in ("ammo", "external") else "external"
+        ammo_id = item.get("ammo_holding_id") or None
+        if ammo_id:
+            ah = hmap.get(ammo_id)
+            if ah is None or ah.get("bucket") != "ammo_cash":
+                ammo_id = None
+        out.append({
+            "id": pid,
+            "holding_id": h["id"],
+            "index_code": ic,
+            "source": source,
+            "ammo_holding_id": ammo_id,
+            "active": active,
+            "start_asof": str(item.get("start_asof") or ""),
+            "created_at": item.get("created_at") or now_iso(),
+            "note": str(item.get("note") or "")[:200],
+        })
+    return out, errs
+
+
+def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
+    """把前端提交的 holdings/plans/settings 合并进现有 state；返回 (new_state, errors)。
+
+    保留 trades / processed / sell_plans / last_events；清理被删除持仓相关的计划与卖出计划。
+    """
+    st = copy.deepcopy(existing) if existing else default_state()
+    errs: list[str] = []
+    st.setdefault("settings", default_settings())
+    for k, v in default_settings().items():
+        st["settings"].setdefault(k, v)
+
+    if "settings" in payload and isinstance(payload["settings"], dict):
+        new = payload["settings"]
+        old = st["settings"]
+        if "initial_asset" in new:
+            a0 = _num(new.get("initial_asset"), -1.0)
+            if a0 < 0:
+                errs.append("启用时总资产 A0 不能为负")
+            else:
+                old["initial_asset"] = round(a0, 2)
+        if "unit_override" in new:
+            ov = new.get("unit_override")
+            if ov is None or str(ov).strip() == "":
+                old["unit_override"] = None
+            else:
+                v = _num(ov, -1.0)
+                if v <= 0:
+                    errs.append("自定义每份基数 U 必须大于 0，或留空使用公式")
+                else:
+                    old["unit_override"] = round(v, 4)
+        if "quarter_done" in new:
+            old["quarter_done"] = str(new.get("quarter_done") or "")[:16]
+        if "sell_proceeds_holding_id" in new:
+            sid = new.get("sell_proceeds_holding_id") or None
+            old["sell_proceeds_holding_id"] = str(sid) if sid else None
+        if "nav_ttl_hours" in new:
+            ttl = _num(new.get("nav_ttl_hours"), 3.0)
+            old["nav_ttl_hours"] = min(24.0, max(0.25, ttl))
+
+    if "holdings" in payload:
+        holdings, herrs = _clean_holdings(payload.get("holdings") or [])
+        errs += herrs
+        st["holdings"] = holdings
+    if "plans" in payload:
+        plans, perrs = _clean_plans(payload.get("plans") or [], st.get("holdings") or [])
+        errs += perrs
+        st["plans"] = plans
+
+    # 清理孤立/不一致的派生状态
+    hmap = {h["id"]: h for h in st.get("holdings") or []}
+    live_idx = {h.get("index_code") for h in st.get("holdings") or []
+                if h.get("bucket") == "ammo_index" and h.get("index_code")}
+    st["sell_plans"] = {k: v for k, v in (st.get("sell_plans") or {}).items() if k in live_idx}
+    plan_ids = {p["id"] for p in st.get("plans") or []}
+    st["processed"] = {k: v for k, v in (st.get("processed") or {}).items() if k in plan_ids}
+    # 卖出回款目标/计划扣款来源 id 失效时清空
+    sid = st["settings"].get("sell_proceeds_holding_id")
+    if sid:
+        sh = hmap.get(sid)
+        if sh is None or sh.get("bucket") != "ammo_cash":
+            st["settings"]["sell_proceeds_holding_id"] = None
+    for p in st.get("plans") or []:
+        aid = p.get("ammo_holding_id")
+        if aid:
+            ah = hmap.get(aid)
+            if ah is None or ah.get("bucket") != "ammo_cash":
+                p["ammo_holding_id"] = None
+    st["updated_at"] = now_iso()
+    return st, errs
+
+
+def quote_status(quotes: dict | None, code: str) -> dict:
+    q = (quotes or {}).get(str(code))
+    nd, nav = _latest_nav(q)
+    if nav is None:
+        return {"ok": False, "nav": None, "nav_date": None, "name": None}
+    return {"ok": True, "nav": nav, "nav_date": nd, "name": (q or {}).get("name") or ""}

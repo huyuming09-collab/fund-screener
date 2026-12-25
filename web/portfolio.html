@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>持仓与定投参考 · 本地模块</title>
+<link rel="stylesheet" href="portfolio.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">持</div>
+    <div>
+      <h1>持仓与定投参考</h1>
+      <p class="sub" id="hdrSub">本地模块 · 读取 web/data.js</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button id="btnSync" class="btn primary" type="button">同步数据/净值</button>
+    <button id="btnForceNav" class="btn ghost" type="button">强制刷新净值</button>
+    <button id="btnExport" class="btn ghost" type="button">导出备份</button>
+    <button id="btnImport" class="btn ghost" type="button">导入备份</button>
+    <input id="fileImport" type="file" accept=".json,application/json" hidden>
+  </div>
+</header>
+<div id="banner" class="banner"></div>
+<main class="wrap" id="main">
+  <section id="secOverview" class="card"></section>
+  <section id="secSignals" class="card"></section>
+  <section id="secPlans" class="card"></section>
+  <section id="secHoldings" class="card"></section>
+  <section id="secRecs" class="card"></section>
+  <section id="secTrades" class="card"></section>
+  <section id="secSettings" class="card"></section>
+</main>
+<footer class="footer" id="footer"></footer>
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <button class="modal-close" id="modalClose" type="button" aria-label="关闭">×</button>
+    <div id="modalBody"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="portfolio.js"></script>
+</body>
+</html>
