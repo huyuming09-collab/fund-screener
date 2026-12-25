@@ -293,7 +293,7 @@ def handle_sell_confirm(payload: dict) -> dict:
         state, trade, err = pa.confirm_sell(state, market, quotes, index_code)
         if err:
             return {"ok": False, "error": err}
-        events = [f"已记录卖出：{trade.get('description')} {trade.get('amount', 0):.2f} 元（回款入弹药·债券/现金）"]
+        events = [f"已记录卖出：{trade.get('description')} {trade.get('amount', 0):.2f} 元（回款入弹药·债券基金）"]
         state["last_events"] = {"at": now_iso(), "asof": market.get("asof"), "items": events}
         save_state(state)
         view = pa.build_view(state, market, quotes)
@@ -365,8 +365,12 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "PortfolioLocal/1.0"
 
     def log_message(self, fmt, *args):  # 安静一点，只打印 API 错误/同步事件
-        if "/api/" in (args[0] if args else ""):
-            print(f"[portfolio] {self.address_string()} {fmt % args}", flush=True)
+        try:
+            text = fmt % args if args else str(fmt)
+        except Exception:  # send_error 可能传 HTTPStatus/非字符串，日志不能再抛异常
+            text = f"{fmt} {args!r}"
+        if "/api/" in text:
+            print(f"[portfolio] {self.address_string()} {text}", flush=True)
 
     def _send_json(self, obj: dict, status: int = 200) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")

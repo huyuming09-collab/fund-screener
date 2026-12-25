@@ -10,36 +10,47 @@
 <header class="topbar">
   <div class="brand">
     <div class="logo">持</div>
-    <div>
+    <div class="brand-txt">
       <h1>持仓与定投参考</h1>
-      <p class="sub" id="hdrSub">本地模块 · 读取 web/data.js</p>
+      <p class="sub" id="hdrSub">准备连接本地模块…</p>
     </div>
   </div>
   <div class="top-actions">
-    <button id="btnSync" class="btn primary" type="button">同步数据/净值</button>
-    <button id="btnForceNav" class="btn ghost" type="button">强制刷新净值</button>
-    <button id="btnExport" class="btn ghost" type="button">导出备份</button>
-    <button id="btnImport" class="btn ghost" type="button">导入备份</button>
-    <input id="fileImport" type="file" accept=".json,application/json" hidden>
+    <button id="btnSync" class="btn primary" type="button">同步数据</button>
   </div>
 </header>
+
+<nav class="tabs" id="tabs" aria-label="页面分区">
+  <div class="tabs-inner">
+    <button type="button" class="tab active" data-action="switch-tab" data-tab="overview">总览</button>
+    <button type="button" class="tab" data-action="switch-tab" data-tab="holdings">持仓</button>
+    <button type="button" class="tab" data-action="switch-tab" data-tab="plans">定投</button>
+    <button type="button" class="tab" data-action="switch-tab" data-tab="recs">低估推荐</button>
+    <button type="button" class="tab" data-action="switch-tab" data-tab="more">记录与设置</button>
+  </div>
+</nav>
+
 <div id="banner" class="banner"></div>
+
 <main class="wrap" id="main">
-  <section id="secOverview" class="card"></section>
-  <section id="secSignals" class="card"></section>
-  <section id="secPlans" class="card"></section>
-  <section id="secHoldings" class="card"></section>
-  <section id="secRecs" class="card"></section>
-  <section id="secTrades" class="card"></section>
-  <section id="secSettings" class="card"></section>
+  <section id="secOverview" class="pane" data-pane="overview"></section>
+  <section id="secSignals" class="pane" data-pane="overview"></section>
+  <section id="secHoldings" class="pane" data-pane="holdings"></section>
+  <section id="secPlans" class="pane" data-pane="plans"></section>
+  <section id="secRecs" class="pane" data-pane="recs"></section>
+  <section id="secTrades" class="pane" data-pane="more"></section>
+  <section id="secSettings" class="pane" data-pane="more"></section>
 </main>
+
 <footer class="footer" id="footer"></footer>
+
 <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
   <div class="modal-box">
     <button class="modal-close" id="modalClose" type="button" aria-label="关闭">×</button>
     <div id="modalBody"></div>
   </div>
 </div>
+<input id="fileImport" type="file" accept=".json,application/json" hidden>
 <div id="toast" class="toast hidden"></div>
 <script src="portfolio.js"></script>
 </body>

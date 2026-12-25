@@ -516,17 +516,37 @@ def test_sell_plan_flow_pause_clear_and_undo():
     assert any("卖出计划清零" in e for e in events3)
 
 
-def test_sell_confirm_creates_cash_destination_when_none():
+def test_sell_confirm_requires_ammo_bond_fund_when_none():
+    """没有「弹药·债券基金」时不再自动建现金占位：卖出回款必须有场外债基接收。"""
     quotes = {"110020": quote("110020", [("2026-12-25", 1.20)])}
     st = mk_state([fund_h("h1", "110020", "ammo_index", 1000.0, "IDX1")])
     market = mk_market(mk_idx("IDX1", "高估行业", 85.0))
     st, _ = pa.process_week(st, market, quotes)
+    before = copy.deepcopy(st)
+    st2, trade, err = pa.confirm_sell(st, market, quotes, "IDX1")
+    assert err is not None and "弹药·债券基金" in err
+    assert trade is None
+    assert st2["holdings"] == before["holdings"]
+    assert not any(h["kind"] == "cash" for h in st2["holdings"])
+    assert [t for t in st2["trades"]] == [t for t in before["trades"]]
+
+
+def test_sell_confirm_goes_to_ammo_bond_fund():
+    """有弹药·债券基金时：按最新净值把回款折算成该基金份额。"""
+    quotes = {"110020": quote("110020", [("2026-12-25", 1.20)]),
+              "110021": quote("110021", [("2026-12-25", 2.00)])}
+    st = mk_state([fund_h("h1", "110020", "ammo_index", 1000.0, "IDX1"),
+                   fund_h("hb", "110021", "ammo_cash", 800.0)])
+    market = mk_market(mk_idx("IDX1", "高估行业", 85.0))
+    st, _ = pa.process_week(st, market, quotes)
     st, trade, err = pa.confirm_sell(st, market, quotes, "IDX1")
-    assert err is None
-    cash_hs = [h for h in st["holdings"] if h["bucket"] == "ammo_cash"]
-    assert len(cash_hs) == 1 and cash_hs[0]["kind"] == "cash"
-    assert cash_hs[0]["amount"] == 200.0
-    assert trade["meta"]["proceeds_to"] == "现金（卖出回款）"
+    assert err is None and trade is not None
+    hmap = {h["id"]: h for h in st["holdings"]}
+    assert hmap["h1"]["shares"] == pytest.approx(1000 - 200 / 1.2, abs=1e-4)
+    assert hmap["hb"]["shares"] == pytest.approx(800 + 200 / 2.0, abs=1e-4)
+    assert {h["bucket"] for h in st["holdings"]} == {"ammo_index", "ammo_cash"}
+    assert not any(h["kind"] == "cash" for h in st["holdings"])
+    assert "基金110021" in trade["meta"]["proceeds_to"]
 
 
 # --------------------------------------------------------------------------- 保存校验 / 视图

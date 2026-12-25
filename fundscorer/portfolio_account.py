@@ -5,7 +5,8 @@
 - 固定仓：红利低波 20%、自由现金流 5%、国证价值100 5% —— 季度再平衡；
   债券底仓 10% —— 只保下限、只补不卖（低于 10% 从弹药补，高于不卖）。
 - 其余 60% 为弹药仓（灵活仓，不做比例平衡）：包含 弹药·已投指数、弹药·主动权益、
-  弹药·债券/现金；主动基金算「弹药仓已用」的权益。
+  弹药·债券基金；**没有独立现金仓**——弹药就是放在债券基金和股票基金里的钱；
+  主动基金算「弹药仓已用」的权益。
 - 弹药·已投指数基金沿用 docs/45 回测规则：
   p<=5/10/15/20 → 本周买 5/3/2/1 份；p>=80 首次记该指数当前市值 S，
   之后每周卖 S/6 共 6 周；跌破 80 暂停、不重置；再次触发买入则卖出计划清零。
@@ -38,7 +39,7 @@ BUCKET_LABELS = {
     "value100": "国证价值100",
     "ammo_index": "弹药·已投指数",
     "ammo_active": "弹药·主动权益",
-    "ammo_cash": "弹药·债券/现金",
+    "ammo_cash": "弹药·债券基金",
 }
 
 BUCKET_ROLES = {
@@ -353,7 +354,7 @@ def get_exec_nav(quote: dict | None, signal_date: str) -> tuple[str, float] | No
 
 
 def holding_value(h: dict, quotes: dict | None) -> float | None:
-    """持仓市值（元）。基金按份额×最新单位净值；缺净值返回 None。现金返回 amount。"""
+    """持仓市值（元）。基金按份额×最新单位净值；缺净值返回 None。旧现金占位返回 amount。"""
     if is_cash_holding(h):
         return round(_num(h.get("amount"), 0.0), 2)
     code = str(h.get("code") or "")
@@ -519,7 +520,7 @@ def rebalance_plan(state: dict, allocation: dict, quotes: dict | None = None) ->
 
     - 红利低波 20% / 自由现金流 5% / 国证价值100 5%：调回目标（超配卖、低配买）。
     - 债券底仓 10%：只保下限，只补不卖。
-    - 弹药：不参与平衡；弹药·债券/现金 是买入资金来源，固定仓卖出款也回到弹药现金。
+    - 弹药：不参与平衡；弹药·债券基金 是买入资金来源，固定仓卖出款也回到弹药债券基金。
     """
     total = _num(allocation.get("total"), 0.0)
     result = {
@@ -728,7 +729,7 @@ def _bucket_amount(state: dict, quotes: dict | None, bucket: str) -> float:
 
 
 def _plan_ammo_deduction(state: dict, quotes: dict | None, amount: float, preferred_id: str | None) -> list[dict]:
-    """从弹药·债券/现金 持仓里按金额扣款（优先指定持仓，不足按市值比例分摊其余）。"""
+    """从弹药·债券基金持仓里按金额扣款（优先指定持仓，不足按市值比例分摊其余）。"""
     holdings = [h for h in (state.get("holdings") or []) if h.get("bucket") == "ammo_cash"]
     vals: dict[str, float] = {}
     for h in holdings:
@@ -896,7 +897,7 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
             if cash_total <= 0:
                 p_proc[asof] = {"action": "skipped_no_ammo", "k": k, "p": round(pv, 2),
                                 "raw": amt_info["raw"], "amount": round(amount, 2), "at": now_iso()}
-                events.append(f"{h.get('name', hid)} 定投计划：弹药·债券/现金 不足，本周（{asof}）未自动买入")
+                events.append(f"{h.get('name', hid)} 定投计划：弹药·债券基金 不足，本周（{asof}）未自动买入")
                 continue
             if amount > cash_total + 1e-9:
                 amount = round(cash_total, 2)
@@ -905,7 +906,7 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
             if not ammo_changes:
                 p_proc[asof] = {"action": "skipped_no_ammo", "k": k, "p": round(pv, 2),
                                 "raw": amt_info["raw"], "amount": round(amount, 2), "at": now_iso()}
-                events.append(f"{h.get('name', hid)} 定投计划：没有可扣款的弹药·债券/现金持仓，本周未自动买入")
+                events.append(f"{h.get('name', hid)} 定投计划：没有可扣款的弹药·债券基金持仓，本周未自动买入")
                 continue
         exec_pair = get_exec_nav((quotes or {}).get(str(h.get("code") or "")), asof)
         if exec_pair is None:
@@ -959,7 +960,7 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
             "at": now_iso(),
         }
         part_txt = "（弹药不足，按可用金额部分买入）" if partial else ""
-        src_txt = "弹药·债券/现金" if source == "ammo" else "外部资金"
+        src_txt = "弹药·债券基金" if source == "ammo" else "外部资金"
         events.append(
             f"自动定投记账：{h.get('name', hid)} 买入 {amount:.2f} 元（{idx_name} p={pv:.1f}，{k}份，"
             f"源：{src_txt}）@净值 {nav_date} {nav:.4f}{part_txt}"
@@ -970,8 +971,12 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
     return state, events
 
 
-def _sell_destination(state: dict, quotes: dict | None) -> tuple[dict, float | None]:
-    """卖出回款入账的弹药现金持仓：优先设置指定，其次第一只有可用净值的 ammo_cash 持仓；都没有则新建手工现金持仓。"""
+def _sell_destination(state: dict, quotes: dict | None) -> tuple[dict | None, float | None]:
+    """卖出回款入账的「弹药·债券基金」持仓：优先设置指定，其次第一只有可用净值的 ammo_cash 持仓。
+
+    没有弹药债券基金时返回 (None, None)——本模块没有独立现金仓，不再自动新建现金占位；
+    旧状态里遗留的现金占位持仓仍可接收回款。
+    """
     holdings = state.get("holdings") or []
     cash_hs = [h for h in holdings if h.get("bucket") == "ammo_cash"]
     sid = (state.get("settings") or {}).get("sell_proceeds_holding_id")
@@ -982,23 +987,11 @@ def _sell_destination(state: dict, quotes: dict | None) -> tuple[dict, float | N
         _, nav = _latest_nav((quotes or {}).get(str(h.get("code") or "")))
         if nav is not None and nav > 0:
             return h, nav
-    new_h = {
-        "id": new_id("h"),
-        "kind": "cash",
-        "code": "",
-        "name": "现金（卖出回款）",
-        "bucket": "ammo_cash",
-        "shares": None,
-        "amount": 0.0,
-        "index_code": None,
-        "note": "卖出回款自动创建",
-    }
-    state.setdefault("holdings", []).append(new_h)
-    return new_h, None
+    return None, None
 
 
 def confirm_sell(state: dict, market: dict, quotes: dict | None, index_code: str) -> tuple[dict, dict | None, str | None]:
-    """记录本周执行一次高估卖出（S/6）：按该指数下各持仓当前市值比例卖出，回款入弹药现金。"""
+    """记录本周执行一次高估卖出（S/6）：按该指数下各持仓当前市值比例卖出，回款入弹药·债券基金。"""
     idx = (market.get("indices") or {}).get(index_code)
     if not idx:
         return state, None, "找不到该指数的估值数据"
@@ -1042,6 +1035,9 @@ def confirm_sell(state: dict, market: dict, quotes: dict | None, index_code: str
         details.append({"holding_id": h["id"], "code": h.get("code"), "name": h.get("name"),
                         "amount": round(part, 2), "shares_delta": sd, "nav": nav, "nav_date": nd})
     dest, dest_nav = _sell_destination(state, quotes)
+    if dest is None:
+        return state, None, ("还没有可接收卖出回款的「弹药·债券基金」持仓：请先添加一只场外债券基金"
+                             "（份额可填 0，等回款自动按净值折算），再记录卖出。")
     if is_cash_holding(dest):
         changes.append({"holding_id": dest["id"], "amount_delta": round(slice_amt, 2), "kind": "cash"})
         dest_desc = dest.get("name")
@@ -1302,7 +1298,7 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
             out["week_status"] = "no_ammo"
             out["week_label"] = "弹药不足未买"
             out["message"] = (f"本周（{asof}）触发 {detail.get('k')} 份买入（约 {detail.get('amount', 0):.2f} 元），"
-                              f"但弹药·债券/现金不足，未自动买入。")
+                              f"但弹药·债券基金不足，未自动买入。")
         elif act == "rounded_zero":
             out["week_status"] = "rounded_zero"
             out["week_label"] = "金额圆整为 0"
@@ -1320,7 +1316,7 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
     if out["source"] == "ammo" and _bucket_amount(state, quotes, "ammo_cash") <= 0:
         out["week_status"] = "no_ammo"
         out["week_label"] = "弹药不足"
-        out["message"] = "本周触发买入但弹药·债券/现金不足，待补足后下次同步再试。"
+        out["message"] = "本周触发买入但弹药·债券基金不足，待补足后下次同步再试。"
         return out
     exec_pair = get_exec_nav((quotes or {}).get(str(out["fund_code"])), asof)
     if exec_pair is None:
