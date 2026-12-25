@@ -47,6 +47,7 @@ import industry_valuation_dca_v8 as v8        # noqa: E402
 import industry_valuation_dca_v9 as v9        # noqa: E402
 import portfolio_ratio_optimizer as pro       # noqa: E402
 import small_index_timing_backtest as sit     # noqa: E402
+import strategy_validity_test as svt           # noqa: E402
 
 START = pd.Timestamp("2018-01-05")
 END = pd.Timestamp("2026-11-27")
@@ -55,6 +56,15 @@ SELL = [(70, 0.70), (80, 0.40), (90, 0.0)]
 N = 10
 OUT = ROOT / "docs" / "flex_ammo_dca_result.json"
 
+# 用户口径是「只选几只指数」，不是把平台 100 只全部一起买。这里用 docs/35 的
+# 「现行五只」（宽基 2 + 行业 3）及其子集做对照（2026-12-25 补）。
+SMALL_POOLS = {
+    "V1五只(300/500/可选/医药/信息)": ["SH000300", "SH000905", "SH000989", "CSI000933", "CSI000935"],
+    "V2宽基两只(300/500)": ["SH000300", "SH000905"],
+    "V3单只沪深300": ["SH000300"],
+    "V5行业三只(可选/医药/信息)": ["SH000989", "CSI000933", "CSI000935"],
+}
+
 
 def load_d_ret():
     """红利低波全收益代理的周度净收益（已扣 0.30%/年）。"""
@@ -62,6 +72,17 @@ def load_d_ret():
     dy, dc, src = sit.load_div_yield(pro.D_CODE)
     d_tri = sit.build_tri(d_close, dy, dc)
     return pro.net_weekly_return(d_tri), src, str(d_close.index.min().date())
+
+
+def load_small_pool(codes, grid):
+    """用 svt.sector_universe 取宽基/行业指数（含 SH000300/905），同 v9.prepare 口径。"""
+    uni, _dropped = svt.sector_universe(grid[0], extra_codes=codes)
+    have = {x[0]: x for x in uni}
+    missing = [c for c in codes if c not in have]
+    clean = [(c, have[c][1], "行业", have[c][2], have[c][4], have[c][5], have[c][3])
+             for c in codes if c in have]
+    sc, sl, _dl = v9.prepare(clean, grid, "tr")
+    return sc, sl, missing
 
 
 def run_flex_dca(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
@@ -79,6 +100,8 @@ def run_flex_dca(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
     sched = {c: 0.0 for c in codes}
     values, eqs, bonds = [], [], []
     n_buy = n_sell = n_dry = 0
+    hold_counts = []
+    n_buy_months = 0
     turned = 0.0
     qdates = set(pd.date_range(grid[0], grid[-1], freq="QE")) if rebal_d else set()
     for i, T in enumerate(grid):
@@ -157,6 +180,7 @@ def run_flex_dca(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                     continue
                 cands.append((float(p), c, unit * total0 * m))
             cands.sort()
+            did_buy = False
             for p, c, amt in cands:
                 total = vD + vB + sum(hold.values())
                 avail = vB - floor * total
@@ -171,6 +195,9 @@ def run_flex_dca(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                 active[c] = None
                 sched[c] = 0.0
                 n_buy += 1
+                did_buy = True
+            if did_buy:
+                n_buy_months += 1
         # 底仓季末再平衡
         if T in qdates and vD > 0:
             total = vD + vB + sum(hold.values())
@@ -187,18 +214,26 @@ def run_flex_dca(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                     vD += use
                     vB -= use
                     turned += use
+        hold_counts.append(sum(1 for c in codes if hold[c] > 0))
         total = vD + vB + sum(hold.values())
         values.append(total)
         eqs.append(sum(hold.values()) / total)
         bonds.append(vB / total)
     values = np.array(values)
+    eqs = np.array(eqs)
+    hc = np.array(hold_counts)
+    month_ends = [i for i in range(1, len(grid)) if grid[i].month != grid[i - 1].month]
+    eq_first_month = float(eqs[month_ends[0] - 1]) if month_ends else float(eqs[0])
     cagr = (values[-1] / total0) ** (52.0 / len(values)) - 1.0
     mdd = float((values / np.maximum.accumulate(values) - 1).min())
     out = {"cagr": float(cagr), "mdd": mdd, "end": float(values[-1]),
            "eq_avg": float(np.mean(eqs)), "eq_max": float(np.max(eqs)),
            "bond_min": float(np.min(bonds)), "bond_avg": float(np.mean(bonds)),
            "n_buy": n_buy, "n_sell": n_sell, "n_dry": n_dry,
-           "turnover_x": float(turned / np.mean(values))}
+           "turnover_x": float(turned / np.mean(values)),
+           "n_codes": len(codes), "hold_avg": float(hc.mean()),
+           "hold_max": int(hc.max()), "eq_first_month": eq_first_month,
+           "buy_months": n_buy_months}
     return out
 
 
@@ -269,6 +304,32 @@ def main():
         print(f"{'敏感性 ' + lab:<16} 年化 {r['cagr']*100:6.2f}%  回撤 {r['mdd']*100:6.1f}%  "
               f"股票均/峰 {r['eq_avg']*100:5.1f}/{r['eq_max']*100:5.1f}%  "
               f"债最低 {r['bond_min']*100:5.1f}%")
+    # 4 小池（几只指数）：按用户「只选几只」的口径
+    out["small_pools"] = {}
+    all_small = sorted({c for cc in SMALL_POOLS.values() for c in cc})
+    pool_cs, pool_cl, pool_missing = load_small_pool(all_small, grid)
+    if pool_missing:
+        print(f"[小池] 缺 {pool_missing}")
+    for pname, codes in SMALL_POOLS.items():
+        sub = [c for c in codes if c in pool_cs]
+        missing = [c for c in codes if c not in pool_cs]
+        if missing:
+            print(f"[小池] {pname}: 缺 {missing}，跳过")
+            continue
+        csm = {c: pool_cs[c] for c in sub}
+        clm = {c: pool_cl[c] for c in sub}
+        for unit in (0.001, 0.005, 0.02):
+            r = run_flex_dca(csm, clm, grid, d_ret, bm, unit=unit, cadence="M")
+            key = f"{pname}｜unit={unit*100:.1f}%/月"
+            out["small_pools"][key] = r
+            print(f"{key:<44} 年化 {r['cagr']*100:6.2f}%  回撤 {r['mdd']*100:6.1f}%  "
+                  f"股票均/峰 {r['eq_avg']*100:5.1f}/{r['eq_max']*100:5.1f}%  首月末 {r['eq_first_month']*100:5.1f}%  "
+                  f"持仓只数 均/最大 {r['hold_avg']:4.1f}/{r['hold_max']:2d}  买入月 {r['buy_months']:3d}  "
+                  f"债最低 {r['bond_min']*100:5.1f}%")
+    print(f"[100只全池诊断] 各 unit 持仓只数 均/最大 / 首月末股票占比：")
+    for k, r in out["rows"].items():
+        if "unit=" in k and "周" not in k:
+            print(f"  {k:<14} 持仓 {r['hold_avg']:4.1f}/{r['hold_max']:3d}  首月末 {r['eq_first_month']*100:5.1f}%  买入月 {r['buy_months']}")
     out["runtime_s"] = round(time.time() - t0, 1)
     OUT.write_text(json.dumps(out, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     print(f"[完成] {time.time() - t0:.0f}s → {OUT.relative_to(ROOT)}")
