@@ -54,9 +54,9 @@ def mk_state(holdings, plans=None, *, a0=100000.0, **settings):
     return s
 
 
-def mk_plan(pid, hid, idx, source="external", ammo=None, active=True):
+def mk_plan(pid, hid, idx, source="external", ammo=None, active=True, start_asof="2026-12-18"):
     return {"id": pid, "holding_id": hid, "index_code": idx, "source": source,
-            "ammo_holding_id": ammo, "active": active, "start_asof": ASOF,
+            "ammo_holding_id": ammo, "active": active, "start_asof": start_asof,
             "created_at": "2026-12-25T00:00:00+00:00", "note": ""}
 
 
@@ -244,17 +244,24 @@ def test_rebalance_priority_bond_then_others_with_limited_cash():
 def test_rebalance_window_quarters():
     assert pa.quarter_key("2026-12-25") == "2026Q4"
     assert pa.quarter_end("2026-12-25") == dt.date(2026, 12, 31)
-    w = pa.rebalance_window("2026-12-25")
+    w = pa.rebalance_window("2026-12-25", today="2026-12-25")
     assert w["due"] is True and w["quarter"] == "2026Q4"
     assert w["days_to_end"] == 6
-    w2 = pa.rebalance_window("2026-12-10")
+    w2 = pa.rebalance_window("2026-12-10", today="2026-12-10")
     assert w2["due"] is False and w2["quarter"] is None
-    w3 = pa.rebalance_window("2027-01-03")
+    w3 = pa.rebalance_window("2027-01-03", today="2027-01-03")
     assert w3["due"] is True and w3["quarter"] == "2026Q4"
-    w4 = pa.rebalance_window("2027-01-20")
+    w4 = pa.rebalance_window("2027-01-20", today="2027-01-20")
     assert w4["due"] is False
-    w5 = pa.rebalance_window("2026-03-31")
+    w5 = pa.rebalance_window("2026-03-31", today="2026-03-31")
     assert w5["due"] is True and w5["quarter"] == "2026Q1"
+
+
+def test_rebalance_window_uses_today_not_data_asof():
+    # 数据基准日 12-11 不在窗口；但今天 12-25 已进入季末窗口，应按今天提醒。
+    w = pa.rebalance_window("2026-12-11", today="2026-12-25")
+    assert w["due"] is True and w["quarter"] == "2026Q4"
+    assert w["days_to_end"] == 6 and w["today"] == "2026-12-25"
 
 
 # --------------------------------------------------------------------------- 基金自动识别
@@ -299,7 +306,7 @@ def test_dca_external_buy_idempotent_and_pending_nav():
     market = mk_market(idx)
     st = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
                   [mk_plan("p1", "h1", "IDX1", "external")])
-    # 只有信号日之前净值 → 待净值，不记账、不标记已处理
+    # 只有信号日及之前净值 → 待净值，不记账、不标记已处理（严格用信号日之后净值）
     quotes = {"025497": quote("025497", [("2026-12-24", 1.05)])}
     st, events = pa.process_week(st, market, quotes)
     assert st["trades"] == [] and events == []
@@ -308,15 +315,22 @@ def test_dca_external_buy_idempotent_and_pending_nav():
     pv = view["plans"][0]
     assert pv["week_status"] == "pending_nav" and pv["k"] == 3 and pv["amount"] == 350.0
 
-    # 信号日（含）之后净值出现 → 买 k=3 份 → 350 元 / 1.10
-    quotes = {"025497": quote("025497", [("2026-12-24", 1.05), ("2026-12-25", 1.10)])}
+    # 信号日当天净值仍不能用 → 继续待净值
+    quotes = {"025497": quote("025497", [("2026-12-24", 1.05), ("2026-12-25", 1.05)])}
+    st, events = pa.process_week(st, market, quotes)
+    assert st["trades"] == [] and events == []
+    assert pa.build_view(st, market, quotes)["plans"][0]["week_status"] == "pending_nav"
+
+    # 信号日之后净值出现 → 买 k=3 份 → 350 元 / 1.10
+    quotes = {"025497": quote("025497", [("2026-12-24", 1.05), ("2026-12-25", 1.05),
+                                           ("2026-12-28", 1.10)])}
     st, events = pa.process_week(st, market, quotes)
     h = st["holdings"][0]
     assert h["shares"] == pytest.approx(350.0 / 1.10, abs=1e-6)
     assert len(st["trades"]) == 1
     t = st["trades"][0]
     assert t["kind"] == "dca_auto" and t["amount"] == 350.0 and t["nav"] == 1.10
-    assert t["date"] == "2026-12-25" and t["meta"]["k"] == 3 and t["meta"]["source"] == "external"
+    assert t["date"] == "2026-12-28" and t["meta"]["k"] == 3 and t["meta"]["source"] == "external"
     assert t["meta"]["raw_amount"] == pytest.approx(346.15)
     assert st["processed"]["p1"][ASOF]["action"] == "bought"
     assert any("自动定投记账" in e for e in events)
@@ -373,12 +387,70 @@ def test_dca_no_buy_and_stale_and_paused():
     assert pa.build_view(st3, market, quotes)["plans"][0]["week_status"] == "paused"
 
 
+def test_new_plan_starts_next_data_week_not_retroactive():
+    idx = mk_idx("IDX1", "低估行业", 8.0)
+    market = mk_market(idx)
+    quotes = {"025497": quote("025497", [("2026-12-24", 1.05), ("2026-12-25", 1.05),
+                                           ("2026-12-28", 1.10), ("2027-01-04", 1.20)])}
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                  [mk_plan("p1", "h1", "IDX1", start_asof=ASOF)])
+    # 创建当周（asof == start_asof）不追溯：不买、不写 processed
+    st, events = pa.process_week(st, market, quotes)
+    assert st["trades"] == [] and events == [] and not st["processed"].get("p1")
+    pv = pa.build_view(st, market, quotes)["plans"][0]
+    assert pv["week_status"] == "pending_start" and pv["week_label"] == "下周生效"
+    assert "不追溯" in pv["message"]
+
+    # 下一数据周才生效：2027-01-01 的信号用之后第一条净值 2027-01-04 记账
+    next_market = mk_market(mk_idx("IDX1", "低估行业", 8.0, vdate="2027-01-01"),
+                            asof="2027-01-01")
+    st, events = pa.process_week(st, next_market, quotes)
+    assert len(st["trades"]) == 1
+    t = st["trades"][0]
+    assert t["date"] == "2027-01-04" and t["meta"]["week"] == "2027-01-01"
+    assert t["amount"] == 350.0 and any("自动定投记账" in e for e in events)
+
+
+def test_wait_unit_when_a0_missing_never_shows_zero_yuan_buy():
+    market = mk_market(mk_idx("IDX1", "低估行业", 8.0))
+    quotes = {"025497": quote("025497", [("2026-12-28", 1.10)])}
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 0.0, "IDX1")],
+                  [mk_plan("p1", "h1", "IDX1")], a0=0.0)
+    st, events = pa.process_week(st, market, quotes)
+    assert st["trades"] == [] and events == [] and not st["processed"].get("p1")
+    view = pa.build_view(st, market, quotes)
+    pv = view["plans"][0]
+    assert pv["week_status"] == "wait_unit" and pv["week_label"] == "待设每份基数"
+    assert pv["k"] == 3 and pv["amount"] == 0.0
+    assert "0 元" not in pv["message"] and "设置每份基数" in pv["message"]
+    sig = view["signals"][0]
+    assert sig["status"] == "wait_unit" and sig["status_label"] == "待设每份基数"
+    assert sig["k"] == 3 and sig["amount"] == 0.0
+    assert "还没设置每份基数" in sig["message"] and "≈ 0" not in sig["message"]
+    # 未设 U 只影响低估买入档；p>20 的持有/卖出不依赖金额换算，不能误显示“待设基数”。
+    hold_st = mk_state([fund_h("h2", "025498", "ammo_index", 100.0, "IDX2")],
+                       [mk_plan("p2", "h2", "IDX2")], a0=0.0)
+    hold_view = pa.build_view(hold_st, mk_market(mk_idx("IDX2", "正常持有", 30.0)),
+                              {"025498": quote("025498", [("2026-12-25", 1.0)])})
+    hold_sig = hold_view["signals"][0]
+    assert hold_sig["status"] == "hold" and hold_sig["status_label"] == "持有不动"
+    assert hold_sig["k"] == 0 and hold_sig["amount"] == 0.0
+    assert hold_view["plans"][0]["week_status"] != "wait_unit"
+    # 页面估值池带 fresh 标记，过期指数用于前端警示
+    stale = pa.build_view(
+        pa.default_state(),
+        mk_market(mk_idx("OLD", "旧指数", 9.4, type_="行业", hist="近10年",
+                         vdate="2024-09-06")),
+        {})["universe"][0]
+    assert stale["fresh"] is False and stale["history_label"] == "近10年"
+
+
 def test_dca_ammo_source_partial_and_no_ammo():
     idx = mk_idx("IDX1", "低估行业", 8.0)  # k=3 → 350 元
     market = mk_market(idx)
     quotes = {
-        "025497": quote("025497", [("2026-12-25", 1.10)]),
-        "020001": quote("020001", [("2026-12-25", 1.00)]),
+        "025497": quote("025497", [("2026-12-28", 1.10)]),
+        "020001": quote("020001", [("2026-12-28", 1.00)]),
     }
     # 弹药现金只有 300 元 < 350 → 部分买入 300 元；弹药份额扣 300
     holdings = [fund_h("ha", "020001", "ammo_cash", 300.0),
@@ -412,9 +484,9 @@ def test_dca_ammo_source_partial_and_no_ammo():
 def test_dca_ammo_pro_rata_across_cash_holdings():
     idx = mk_idx("IDX1", "低估行业", 3.0)  # k=5 → 580 元
     market = mk_market(idx)
-    quotes = {"025497": quote("025497", [("2026-12-25", 1.0)]),
-              "020001": quote("020001", [("2026-12-25", 1.0)]),
-              "020002": quote("020002", [("2026-12-25", 1.0)])}
+    quotes = {"025497": quote("025497", [("2026-12-28", 1.0)]),
+              "020001": quote("020001", [("2026-12-28", 1.0)]),
+              "020002": quote("020002", [("2026-12-28", 1.0)])}
     holdings = [fund_h("ha", "020001", "ammo_cash", 600.0),
                 fund_h("hb", "020002", "ammo_cash", 400.0),
                 cash_h("hc", "手头现金", "ammo_cash", 0.0),
@@ -611,6 +683,7 @@ def test_build_view_warnings_and_empty():
     assert any("每份基数 U" in x for x in empty_view["warnings"])
     ulist = {u["code"]: u["held"] for u in empty_view["universe"]}
     assert ulist == {"IDX1": False, "IDX2": False}
+    assert {u["code"]: u["fresh"] for u in empty_view["universe"]} == {"IDX1": True, "IDX2": True}
 
 
 def test_unit_tiers_and_view_quarter_metadata():
@@ -618,7 +691,8 @@ def test_unit_tiers_and_view_quarter_metadata():
                        asof="2026-12-25")
     st = mk_state([fund_h("h1", "025497", "ammo_index", 100.0, "IDX1")],
                   [mk_plan("p1", "h1", "IDX1")])
-    view = pa.build_view(st, market, {"025497": quote("025497", [("2026-12-25", 1.0)])})
+    view = pa.build_view(st, market, {"025497": quote("025497", [("2026-12-25", 1.0)])},
+                         today=ASOF)
     assert view["unit"]["unit"] == pytest.approx(115.3846, abs=1e-3)
     assert {t["k"]: t["amount"] for t in view["unit"]["tiers"]} == {5: 580.0, 3: 350.0, 2: 230.0, 1: 120.0}
     assert view["quarter"]["due"] is True and view["quarter"]["quarter"] == "2026Q4"

@@ -338,7 +338,7 @@ def _latest_nav(quote: dict | None) -> tuple[str | None, float | None]:
 
 
 def get_exec_nav(quote: dict | None, signal_date: str) -> tuple[str, float] | None:
-    """取信号日（含）之后第一条可用净值：首条 date >= signal_date 的记录。"""
+    """取信号日之后第一条可用净值：严格晚于信号日，避免用周五当天净值回填周五信号。"""
     if not quote:
         return None
     d_sig = _as_date(signal_date)
@@ -346,7 +346,7 @@ def get_exec_nav(quote: dict | None, signal_date: str) -> tuple[str, float] | No
         return None
     for d, nav in quote.get("navs") or []:
         dd = _as_date(d)
-        if dd and dd >= d_sig and _num(nav, 0.0) > 0:
+        if dd and dd > d_sig and _num(nav, 0.0) > 0:
             return str(d), float(nav)
     return None
 
@@ -495,21 +495,29 @@ def quarter_start(d: _dt.date | str) -> _dt.date | None:
     return dd.replace(month=month, day=1)
 
 
-def rebalance_window(asof: str) -> dict:
-    """季度再平衡提醒窗口：季末最后 14 天，或新季前 10 天。"""
-    d = _as_date(asof)
+def rebalance_window(asof: str, today: _dt.date | str | None = None) -> dict:
+    """季度再平衡提醒窗口：按今天判断（季末最后 14 天 / 新季前 10 天）。
+
+    asof 只是数据基准日；不能用它给"今天还剩几天"做倒计时。
+    """
+    d = _as_date(today) if today is not None else _dt.date.today()
+    if not d:
+        d = _as_date(asof)
     if not d:
         return {"due": False, "quarter": None, "note": "无数据日期"}
     qend = quarter_end(d)
     if qend and 0 <= (qend - d).days <= 14:
         return {"due": True, "quarter": quarter_key(d), "days_to_end": (qend - d).days,
+                "today": d.isoformat(),
                 "window": f"季末窗口（距 {qend.isoformat()} 还有 {(qend - d).days} 天）"}
     prev_end = quarter_end(d.replace(day=1) - _dt.timedelta(days=1))
     if prev_end and 0 <= (d - prev_end).days <= 10:
         return {"due": True, "quarter": quarter_key(prev_end), "days_to_end": -(d - prev_end).days,
+                "today": d.isoformat(),
                 "window": f"新季窗口（{prev_end.isoformat()} 后第 {(d - prev_end).days} 天）"}
     nxt = qend.isoformat() if qend else "季末"
     return {"due": False, "quarter": None, "days_to_end": (qend - d).days if qend else None,
+            "today": d.isoformat(),
             "window": f"当前不在再平衡窗口（本季季末 {nxt}）"}
 
 
@@ -888,6 +896,10 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
         p_proc = processed.setdefault(pid, {})
         if asof in p_proc:
             continue
+        d_start = _as_date(plan.get("start_asof"))
+        d_asof = _as_date(asof)
+        if d_start and d_asof and d_asof <= d_start:
+            continue  # 新计划从下一数据周开始生效，不追溯创建当周信号
         k = buy_tier(pv)
         idx_name = idx.get("name") or code
         if k == 0:
@@ -923,7 +935,7 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
                 continue
         exec_pair = get_exec_nav((quotes or {}).get(str(h.get("code") or "")), asof)
         if exec_pair is None:
-            continue  # 等信号日（含）之后的第一条净值公布后再记账；下周/重新同步仍可处理
+            continue  # 等信号日之后的第一条净值公布后再记账；下周/重新同步仍可处理
         nav_date, nav = exec_pair
         shares_buy = amount / nav
         changes: list[dict] = [{
@@ -1172,6 +1184,20 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
         out["status_label"] = "数据过期"
         out["message"] = f"估值日期 {idx.get('valuation_date') or '—'} 已超过 {MAX_STALE_DAYS} 天，本周不出信号。"
         return out
+    # 只有低估买入档需要金额换算；p>20 的持有/高估卖出不依赖 U。
+    if unit <= 0 and pv <= 20.0:
+        k = buy_tier(pv)
+        out.update({
+            "status": "wait_unit", "status_label": "待设每份基数",
+            "k": k, "raw_amount": 0.0, "amount": 0.0,
+        })
+        if out["has_plan"]:
+            out["message"] = (f"p={pv:.1f} ≤20：本周参考买 {k} 份；还没设置每份基数 U（A0 / 自定义 U），"
+                              f"金额未算，本周暂不自动记账。去「更多」设置后从下一数据周生效。")
+        else:
+            out["message"] = (f"p={pv:.1f} ≤20：本周参考买 {k} 份；先到「更多」设置每份基数 U（A0 / 自定义 U），"
+                              f"金额才可换算。")
+        return out
     if pv <= 20.0:
         k = buy_tier(pv)
         amt = dca_amount(k, unit)
@@ -1280,6 +1306,14 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         out["week_label"] = "已暂停"
         out["message"] = "计划已暂停；启用后才会自动检查/记账。"
         return out
+    d_start = _as_date(plan.get("start_asof"))
+    d_asof = _as_date(asof)
+    if d_start and d_asof and d_asof <= d_start:
+        out["week_status"] = "pending_start"
+        out["week_label"] = "下周生效"
+        out["message"] = (f"计划创建于 {plan.get('start_asof')}，不追溯创建当周信号；"
+                          f"从下一数据周开始按估值分位自动检查。")
+        return out
     if not idx:
         out["week_status"] = "no_data"
         out["week_label"] = "无指数数据"
@@ -1326,6 +1360,12 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         out["week_label"] = "不买"
         out["message"] = f"p={_num(p):.1f} 不在买入档（>20），不买。"
         return out
+    if unit <= 0:
+        out["week_status"] = "wait_unit"
+        out["week_label"] = "待设每份基数"
+        out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
+                          f"但还没设置每份基数 U，金额未算，不会自动记账。去「更多」设置后从下一数据周生效。")
+        return out
     if out["source"] == "ammo" and _bucket_amount(state, quotes, "ammo_cash") <= 0:
         out["week_status"] = "no_ammo"
         out["week_label"] = "弹药不足"
@@ -1335,7 +1375,7 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
     if exec_pair is None:
         out["week_status"] = "pending_nav"
         out["week_label"] = "待净值"
-        out["message"] = (f"本周（{asof}）触发 {k} 份 ≈ {amt['amount']:.0f} 元，等待信号日（含）之后的基金净值公布后自动记账。")
+        out["message"] = (f"本周（{asof}）触发 {k} 份 ≈ {amt['amount']:.0f} 元，等待信号日之后的基金净值公布后自动记账。")
     else:
         out["week_status"] = "pending"
         out["week_label"] = "待记账"
@@ -1343,8 +1383,9 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
     return out
 
 
-def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
-    """生成页面所需全部视图（不改 state）。"""
+def build_view(state: dict, market: dict, quotes: dict | None,
+               today: _dt.date | str | None = None) -> dict:
+    """生成页面所需全部视图（不改 state）。today 仅用于再平衡窗口；信号仍用数据基准日。"""
     market = market or {"asof": "", "indices": {}, "generated_at": ""}
     asof = market.get("asof") or ""
     indices = market.get("indices") or {}
@@ -1353,7 +1394,7 @@ def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
     unit = float(uinfo["unit"])
     allocation = compute_allocation(state, quotes)
     rebal = rebalance_plan(state, allocation, quotes)
-    qwin = rebalance_window(asof)
+    qwin = rebalance_window(asof, today=today)
 
     warnings: list[str] = []
     # 缺净值
@@ -1396,7 +1437,7 @@ def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
         s = _signal_for_index(state, market, quotes, code, unit, allocation["holdings"])
         signals.append(s)
     signals.sort(key=lambda s: (
-        0 if s["status"] in ("buy", "sell_pending", "sell_paused", "sell_start", "hold") else 1,
+        0 if s["status"] in ("buy", "wait_unit", "sell_pending", "sell_paused", "sell_start", "hold") else 1,
         _num(s.get("comp_pct"), 999) if s.get("comp_pct") is not None else 999,
         s.get("index_name") or "",
     ))
@@ -1408,6 +1449,7 @@ def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
         "type": idx.get("type") or "", "group": idx.get("group") or "",
         "comp_pct": idx.get("comp_pct"), "history_label": idx.get("history_label") or "",
         "valuation_date": idx.get("valuation_date") or "",
+        "fresh": is_fresh(idx, asof),
         "held": idx["code"] in held_index_codes,
     } for idx in indices.values()]
     universe.sort(key=lambda x: (x["type"] or "", x["name"]))

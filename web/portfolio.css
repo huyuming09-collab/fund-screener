@@ -321,7 +321,7 @@ details.fold[open] summary::before { content: "▾"; }
 .form-row { margin-bottom: 10px; }
 .form-row label { display: block; font-size: 12px; color: #52605b; font-weight: 600; margin-bottom: 4px; }
 .form-row.two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-input[type=text], input[type=number], select {
+input[type=text], input[type=search], input[type=number], select {
   width: 100%; border: 1px solid #d8ded9; border-radius: 8px;
   padding: 8px 10px; background: #fff; color: var(--text);
   font-size: 13.5px; outline: none;
@@ -375,6 +375,26 @@ input:focus, select:focus {
   padding: 10px 20px 26px;
   font-size: 11.5px; color: #8a968f; line-height: 1.7;
 }
+
+/* 2026-12-27 可读性优化：口径提示、折叠列表、估值筛选 */
+.hero-note { margin: -4px 0 0; }
+.notice-inline {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 10px 14px; border: 1px solid #f0d9a8; border-radius: 12px;
+  background: #fdf8ec; color: #73510d; font-size: 13px; line-height: 1.55;
+}
+.rb-summary { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+.fold-list { margin-top: 10px; border-top: 1px solid #eef0eb; padding-top: 6px; }
+.fold-list summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 4px 0; }
+.signal-rest { padding: 8px 0; }
+.signal-rest .signal-title b { font-size: 13px; }
+.signal-rest .signal-meta { margin-top: 2px; }
+.val-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.val-search { flex: 1 1 180px; min-width: 140px; max-width: 260px; }
+.val-type { flex: 0 0 auto; width: auto; max-width: 170px; }
+.val-filters { margin-top: 0; }
+.val-note { margin: 10px 0 0; }
+.val-more { margin-top: 6px; }
 
 @media (max-width: 760px) {
   .topbar { padding: 12px 14px; gap: 10px; }
