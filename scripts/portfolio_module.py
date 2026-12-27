@@ -67,8 +67,17 @@ def _fix_state(st: dict) -> dict:
         st.setdefault(k, v)
     if not isinstance(st.get("settings"), dict):
         st["settings"] = {}
+    # 旧状态没有 a0_mode：已填过固定 A0 的按 fixed 保留旧口径；
+    # 从未填过 A0（0/空）的按新默认 auto 处理。
+    s = st["settings"]
+    if "a0_mode" not in s:
+        try:
+            old_a0 = float(s.get("initial_asset") or 0)
+        except (TypeError, ValueError):
+            old_a0 = 0.0
+        s["a0_mode"] = "fixed" if old_a0 > 0 else "auto"
     for k, v in pa.default_settings().items():
-        st["settings"].setdefault(k, v)
+        s.setdefault(k, v)
     for k in ("holdings", "plans", "trades"):
         if not isinstance(st.get(k), list):
             st[k] = []

@@ -232,8 +232,13 @@
       + '</div></div>';
     html += '<p class="fine hero-note">权益类按桶归类，未穿透基金持仓：固收+ 基金归在债桶时，其股票敞口不计入权益。自动记账只写本页模拟持仓，不会向基金公司下单；实际成交后请核对持仓。</p>';
     if (!(v.unit && v.unit.unit > 0)) {
-      html += '<div class="notice-inline"><span>还没设置每份基数 U，本周买几份暂时算不出金额，也不会自动记账。</span>'
-        + '<button type="button" class="btn small primary" data-action="goto-a0">去设置 A0</button></div>';
+      if (v.unit && v.unit.a0_mode === 'auto') {
+        html += '<div class="notice-inline"><span>每份金额 = 当前总资产 × 0.5% × 12 ÷ 52；目前总资产为 0 或持仓缺净值，暂时算不出每份金额，也不会自动记账。</span>'
+          + '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button></div>';
+      } else {
+        html += '<div class="notice-inline"><span>还没设置每份基数 U，本周买几份暂时算不出金额，也不会自动记账。</span>'
+          + '<button type="button" class="btn small primary" data-action="goto-a0">去设置 A0</button></div>';
+      }
     }
 
     var rowsHtml = '';
@@ -316,7 +321,9 @@
       if (s.status === 'sell_pending') {
         btn = '<button type="button" class="btn small danger" data-action="sell-confirm" data-index="' + esc(s.index_code) + '">记录本周已卖 ¥' + fmtMoney(s.slice) + '</button>';
       } else if (s.status === 'wait_unit') {
-        btn = '<button type="button" class="btn small primary" data-action="goto-a0">去设 A0</button>';
+        btn = S.view.unit && S.view.unit.a0_mode === 'auto'
+          ? '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button>'
+          : '<button type="button" class="btn small primary" data-action="goto-a0">去设 A0</button>';
       } else if (s.status === 'buy' && !s.has_plan) {
         btn = '<button type="button" class="btn small primary" data-action="new-plan-for-index" data-index="' + esc(s.index_code) + '">设计划</button>';
       }
@@ -549,13 +556,15 @@
   // ------------------------------------------------------------------ 设置
   function renderSettings() {
     var v = S.view, st = S.state, s = st.settings || {}, d = v.data || {}, u = v.unit;
-    var html = '<div class="card">' + head('设置与数据', 'A0 只决定每份金额 U，不会自动扣款；所有数据保存在本机仓库 data/ 下的忽略文件里。', '');
+    var auto = !(u.a0_mode === 'fixed');
+    var html = '<div class="card">' + head('设置与数据', 'A0 默认自动取当前总资产（每次同步更新），也可固定基数或自定义 U；只决定每份金额，不会自动扣款；数据保存在本机仓库 data/ 下的忽略文件里。', '');
     html += '<div class="settings-grid">';
     html += '<div class="form-card"><h3>定投金额</h3>'
-      + '<div class="form-row"><label>A0 · 启用时总资产（元）</label><input id="setA0" type="number" step="0.01" min="0" value="' + (Number(s.initial_asset) > 0 ? esc(s.initial_asset) : '') + '" placeholder="例如 100000"></div>'
+      + '<div class="form-row"><label><input id="setA0Auto" type="checkbox"' + (auto ? ' checked' : '') + '> A0 自动 = 当前总资产</label></div>'
+      + '<div class="form-row" id="a0FixedRow"' + (auto ? ' style="display:none"' : '') + '><label>固定 A0（元）</label><input id="setA0" type="number" step="0.01" min="0" value="' + (Number(s.initial_asset) > 0 ? esc(s.initial_asset) : '') + '" placeholder="例如 100000"></div>'
       + '<div class="form-row"><label>自定义每份 U（元，留空按公式）</label><input id="setU" type="number" step="0.01" min="0" value="' + (s.unit_override != null ? esc(s.unit_override) : '') + '" placeholder="留空 = A0 × 0.5% × 12 ÷ 52"></div>'
       + '<p class="form-hint" id="setPreview">当前 U = ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '（'
-      + esc(u.source === 'override' ? '自定义覆盖' : 'A0 × 0.5% × 12 ÷ 52' + (u.a0 > 0 ? '，A0 = ¥' + fmtMoney(u.a0) : '')) + '）。</p>'
+      + esc(u.source === 'override' ? '自定义覆盖' : (u.a0_mode === 'auto' ? 'A0 自动 = 当前总资产' : 'A0 固定') + ' × 0.5% × 12 ÷ 52' + (u.a0 > 0 ? '，A0 = ¥' + fmtMoney(u.a0) : '')) + '）。</p>'
       + '<button type="button" class="btn primary small" data-action="save-settings">保存设置</button></div>';
     html += '<div class="form-card"><h3>数据与备份</h3><ul class="kv">'
       + '<li><span>估值数据基准</span><b>' + esc(d.asof || '—') + '</b></li>'
@@ -987,13 +996,17 @@
   }
 
   async function saveSettings() {
-    var a0El = $('#setA0'), uEl = $('#setU');
-    var a0 = parseNum(a0El ? a0El.value : '');
+    var a0El = $('#setA0'), uEl = $('#setU'), autoEl = $('#setA0Auto');
+    var auto = !(autoEl && !autoEl.checked);
+    var a0 = auto ? parseNum(S.view && S.view.unit ? S.view.unit.a0 : '') : parseNum(a0El ? a0El.value : '');
     var ovRaw = uEl ? (uEl.value || '').trim() : '';
     var ov = ovRaw === '' ? null : parseNum(ovRaw);
-    if (a0 == null || a0 < 0) { toast('A0 需为 ≥0 的数字', 'err'); return; }
+    if (a0 == null) a0 = 0;
+    if (!auto && a0 < 0) { toast('固定 A0 需为 ≥0 的数字', 'err'); return; }
     if (ovRaw !== '' && (ov == null || ov <= 0)) { toast('自定义 U 需为 >0 的数字，或留空', 'err'); return; }
-    var next = Object.assign({}, S.state.settings, { initial_asset: a0, unit_override: ov });
+    var next = Object.assign({}, S.state.settings, {
+      a0_mode: auto ? 'auto' : 'fixed', initial_asset: a0, unit_override: ov
+    });
     UI.settingsDirty = false;
     var j = await persist({ settings: next });
     if (!j) UI.settingsDirty = true;
@@ -1074,9 +1087,13 @@
       UI.tab = 'more';
       applyTab(true);
       setTimeout(function () {
-        var el = $('#setA0');
+        var el = $('#setA0Auto') || $('#setA0');
         if (el) { el.focus(); try { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {} }
       }, 30);
+    },
+    'goto-holdings': function () {
+      UI.tab = 'holdings';
+      applyTab(true);
     },
     'identify-unbound': async function (btn) { await withBusy(btn, identifyUnbound); },
     'new-plan-for-index': function (btn) {
@@ -1106,6 +1123,15 @@
       if (!t) return;
       if (t.id === 'hf_bucket') { updateHoldingModalFields(); return; }
       if (t.id === 'pl_source') { updatePlanModalFields(); return; }
+      if (t.id === 'setA0Auto') {
+        var row = $('#a0FixedRow'), a0El = $('#setA0');
+        if (row) row.style.display = t.checked ? 'none' : '';
+        if (a0El && !t.checked && !String(a0El.value || '').trim()) {
+          a0El.value = (S.view && S.view.unit && S.view.unit.a0) || '';
+        }
+        UI.settingsDirty = true;
+        return;
+      }
       if (t.id === 'fileImport') { importBackup(t.files && t.files[0]); t.value = ''; return; }
       if (t.id === 'valType') { UI.valType = t.value || 'all'; UI.valShowAll = false; renderRecs(); return; }
     });

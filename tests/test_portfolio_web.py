@@ -91,6 +91,7 @@ def _fixture():
         "025500": _quote("025500", ASOF, 1.0),
     }
     st = pa.default_state()
+    st["settings"]["a0_mode"] = "fixed"
     st["settings"]["initial_asset"] = 100000.0
     st["holdings"] = holdings
     st["plans"] = plans

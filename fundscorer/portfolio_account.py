@@ -10,7 +10,8 @@
 - 弹药·已投指数基金沿用 docs/45 回测规则：
   p<=5/10/15/20 → 本周买 5/3/2/1 份；p>=80 首次记该指数当前市值 S，
   之后每周卖 S/6 共 6 周；跌破 80 暂停、不重置；再次触发买入则卖出计划清零。
-- 1 份 U = A0 × 0.5% × 12 / 52（A0 = 启用时总资产，可自定义 U）；
+- 1 份 U = A0 × 0.5% × 12 / 52（A0 默认自动取当前总资产，每次同步更新；
+  也可改为固定 A0 或自定义 U）；
   每周金额四舍五入到 10 元（10 元一档）。
 - 固定仓（红利低波/自由现金流/国证价值100）不需要估值数据也能执行；
   同一大类别只保留 1 只基金。
@@ -224,33 +225,50 @@ def is_fresh(idx: dict | None, asof: str, max_days: int = MAX_STALE_DAYS) -> boo
 
 # --------------------------------------------------------------------------- 定投基数与档位
 
-def unit_amount(settings: dict | None) -> float:
-    """每份基准 U：优先自定义覆盖，否则 A0 × 0.5% × 12/52。"""
+def a0_mode(settings: dict | None) -> str:
+    """A0 口径：默认 auto（当前总资产）；显式 fixed 才使用固定基数。"""
+    return "fixed" if (settings or {}).get("a0_mode") == "fixed" else "auto"
+
+
+def unit_amount(settings: dict | None, total: float | None = None) -> float:
+    """每份基准 U：优先自定义覆盖，否则 A0 × 0.5% × 12/52。
+
+    auto 模式下 A0 取传入的当前总资产 total（未传时退回 settings.initial_asset）；
+    fixed 模式始终取 settings.initial_asset。
+    """
     s = settings or {}
     ov = s.get("unit_override")
     if ov is not None and str(ov).strip() != "":
         v = _num(ov, 0.0)
         if v > 0:
             return v
-    a0 = _num(s.get("initial_asset"), 0.0)
+    if a0_mode(s) == "auto" and total is not None:
+        a0 = _num(total, 0.0)
+    else:
+        a0 = _num(s.get("initial_asset"), 0.0)
     if a0 <= 0:
         return 0.0
     # 每份 = A0 × 0.5%/月 × 12 个月 ÷ 52 周
     return a0 * UNIT_RATIO_PER_YEAR * 12 / WEEKS_PER_YEAR
 
 
-def unit_info(settings: dict | None) -> dict:
+def unit_info(settings: dict | None, total: float | None = None) -> dict:
     s = settings or {}
-    a0 = _num(s.get("initial_asset"), 0.0)
+    mode = a0_mode(s)
+    if mode == "auto" and total is not None:
+        a0 = _num(total, 0.0)
+    else:
+        a0 = _num(s.get("initial_asset"), 0.0)
     ov = s.get("unit_override")
     has_ov = ov is not None and str(ov).strip() != "" and _num(ov, 0.0) > 0
-    unit = unit_amount(s)
+    unit = unit_amount(s, total=total)
     tiers = []
     for k, label in ((5, "p ≤ 5"), (3, "5 < p ≤ 10"), (2, "10 < p ≤ 15"), (1, "15 < p ≤ 20")):
         raw = unit * k
         tiers.append({"k": k, "label": label, "raw": round(raw, 2), "amount": dca_round(raw)})
     return {
         "a0": a0,
+        "a0_mode": mode,
         "unit": round(unit, 4),
         "unit_display": round(unit, 2),
         "source": "override" if has_ov else "formula",
@@ -299,6 +317,7 @@ def dca_amount(k: int, unit: float) -> dict:
 def default_settings() -> dict:
     return {
         "initial_asset": 0.0,
+        "a0_mode": "auto",
         "unit_override": None,
         "quarter_done": "",
         "sell_proceeds_holding_id": None,
@@ -868,11 +887,14 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
     state.setdefault("trades", [])
     state.setdefault("settings", default_settings())
     settings = state["settings"]
+    settings.setdefault("a0_mode", "auto")
 
     _buy_trigger_or_sell_trigger_updates(state, market, quotes, events)
 
     hmap = {h["id"]: h for h in state["holdings"]}
-    unit = unit_amount(settings)
+    # 本周 U 以同步开始时的总资产计一次（同一周内各计划同基数；买入后不复算造成顺序依赖）。
+    total_before = compute_allocation(state, quotes).get("total", 0.0)
+    unit = unit_amount(settings, total=total_before)
     processed = state["processed"]
 
     for plan in state["plans"]:
@@ -993,6 +1015,11 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
 
     if events:
         state["last_events"] = {"at": now_iso(), "asof": asof, "items": events}
+    # auto A0 = 当前总资产：同步结束后把最新总资产落盘，页面/下次同步沿用；
+    # fixed 模式不动 initial_asset。
+    if a0_mode(settings) == "auto":
+        settings["initial_asset"] = round(
+            _num(compute_allocation(state, quotes).get("total"), 0.0), 2)
     return state, events
 
 
@@ -1187,11 +1214,16 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
     # 只有低估买入档需要金额换算；p>20 的持有/高估卖出不依赖 U。
     if unit <= 0 and pv <= 20.0:
         k = buy_tier(pv)
+        auto = a0_mode(state.get("settings")) == "auto"
         out.update({
-            "status": "wait_unit", "status_label": "待设每份基数",
+            "status": "wait_unit", "status_label": "待算每份基数" if auto else "待设每份基数",
             "k": k, "raw_amount": 0.0, "amount": 0.0,
         })
-        if out["has_plan"]:
+        if auto:
+            tail = "补全后下次同步会自动记账。" if out["has_plan"] else "补全后每份金额会自动算出。"
+            out["message"] = (f"p={pv:.1f} ≤20：本周参考买 {k} 份；当前总资产为 0 或持仓缺少净值，"
+                              f"每份金额暂时算不出（A0 自动取当前总资产）。{tail}")
+        elif out["has_plan"]:
             out["message"] = (f"p={pv:.1f} ≤20：本周参考买 {k} 份；还没设置每份基数 U（A0 / 自定义 U），"
                               f"金额未算，本周暂不自动记账。去「更多」设置后从下一数据周生效。")
         else:
@@ -1361,10 +1393,16 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         out["message"] = f"p={_num(p):.1f} 不在买入档（>20），不买。"
         return out
     if unit <= 0:
+        auto = a0_mode(state.get("settings")) == "auto"
         out["week_status"] = "wait_unit"
-        out["week_label"] = "待设每份基数"
-        out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
-                          f"但还没设置每份基数 U，金额未算，不会自动记账。去「更多」设置后从下一数据周生效。")
+        out["week_label"] = "待算每份基数" if auto else "待设每份基数"
+        if auto:
+            out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
+                              f"但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出（A0 自动取当前总资产），"
+                              f"补全后下次同步会自动检查。")
+        else:
+            out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
+                              f"但还没设置每份基数 U，金额未算，不会自动记账。去「更多」设置后从下一数据周生效。")
         return out
     if out["source"] == "ammo" and _bucket_amount(state, quotes, "ammo_cash") <= 0:
         out["week_status"] = "no_ammo"
@@ -1390,9 +1428,9 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     asof = market.get("asof") or ""
     indices = market.get("indices") or {}
     settings = state.get("settings") or default_settings()
-    uinfo = unit_info(settings)
-    unit = float(uinfo["unit"])
     allocation = compute_allocation(state, quotes)
+    uinfo = unit_info(settings, total=allocation.get("total"))
+    unit = float(uinfo["unit"])
     rebal = rebalance_plan(state, allocation, quotes)
     qwin = rebalance_window(asof, today=today)
 
@@ -1410,7 +1448,10 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     if unbound:
         warnings.append(f"有 {len(unbound)} 条「弹药·已投指数」持仓未绑定跟踪指数，已跳过买卖信号；可在「持仓」页点「识别未绑定」。")
     if unit <= 0:
-        warnings.append("还没设置每份基数 U（到「更多」填启用的总资产 A0，或自定义 U），金额暂时无法换算。")
+        if a0_mode(settings) == "fixed":
+            warnings.append("还没设置每份基数 U（到「更多」填固定的总资产 A0，或自定义 U），金额暂时无法换算。")
+        else:
+            warnings.append("A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，暂未算出每份金额 U。")
     if not asof:
         warnings.append("未读到估值数据（web/data.js 缺失或格式异常）。")
     # 同一指数重复 active 计划（理论上保存校验会拦住）
@@ -1597,10 +1638,16 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
     if "settings" in payload and isinstance(payload["settings"], dict):
         new = payload["settings"]
         old = st["settings"]
+        if "a0_mode" in new:
+            mode = str(new.get("a0_mode") or "auto")
+            if mode not in ("auto", "fixed"):
+                errs.append("A0 口径只能是 auto（当前总资产）或 fixed（固定基数）")
+            else:
+                old["a0_mode"] = mode
         if "initial_asset" in new:
             a0 = _num(new.get("initial_asset"), -1.0)
             if a0 < 0:
-                errs.append("启用时总资产 A0 不能为负")
+                errs.append("总资产基数 A0 不能为负")
             else:
                 old["initial_asset"] = round(a0, 2)
         if "unit_override" in new:

@@ -47,6 +47,7 @@ def cash_h(hid, name, bucket, amount):
 
 def mk_state(holdings, plans=None, *, a0=100000.0, **settings):
     s = pa.default_state()
+    s["settings"]["a0_mode"] = "fixed"   # 旧测试沿用固定 A0 口径；auto 行为单独测试
     s["settings"]["initial_asset"] = a0
     s["settings"].update(settings)
     s["holdings"] = holdings
@@ -104,6 +105,26 @@ def test_round_to_10_and_unit_formula():
     # A0 未设置 → U=0 → 金额 0（不会误买）
     assert pa.unit_amount({"initial_asset": 0.0, "unit_override": None}) == 0.0
     assert pa.unit_info({"initial_asset": 0.0})["tiers"][0]["amount"] == 0.0
+
+
+def test_a0_auto_uses_current_total_and_fixed_keeps_base():
+    s = pa.default_settings()
+    assert s["a0_mode"] == "auto"
+    s["initial_asset"] = 999.0  # 旧缓存值不作数
+    info = pa.unit_info(s, total=56993.24)
+    assert info["a0_mode"] == "auto"
+    assert info["a0"] == 56993.24
+    assert info["unit"] == pytest.approx(56993.24 * 0.005 * 12 / 52, abs=1e-4)
+    # 自动模式下总资产为 0 → U=0（不会退回旧 initial_asset）
+    assert pa.unit_info(s, total=0.0)["unit"] == 0.0
+    # fixed 模式始终使用固定基数，忽略当前总资产
+    s2 = dict(s, a0_mode="fixed", initial_asset=100000.0)
+    info2 = pa.unit_info(s2, total=56993.24)
+    assert info2["a0_mode"] == "fixed" and info2["a0"] == 100000.0
+    assert info2["unit"] == pytest.approx(100000 * 0.005 * 12 / 52)
+    # 自定义 U 仍优先
+    info3 = pa.unit_info(dict(s, unit_override=60.0), total=56993.24)
+    assert info3["source"] == "override" and info3["unit"] == 60.0
 
 
 # --------------------------------------------------------------------------- 解析
@@ -445,6 +466,38 @@ def test_wait_unit_when_a0_missing_never_shows_zero_yuan_buy():
     assert stale["fresh"] is False and stale["history_label"] == "近10年"
 
 
+def test_a0_auto_buys_using_current_total_then_refreshes_stored_total():
+    idx = mk_idx("IDX1", "低估行业", 8.0)  # k=3
+    market = mk_market(idx)
+    # 最新净值 12-28 为 1.10 × 100000 份 = 当前总资产 110000；旧 initial_asset=999 应被忽略
+    st = mk_state([fund_h("h1", "025497", "ammo_index", 100000.0, "IDX1")],
+                  [mk_plan("p1", "h1", "IDX1")], a0=999.0, a0_mode="auto")
+    quotes = {"025497": quote("025497", [("2026-12-25", 1.0), ("2026-12-28", 1.10)])}
+    # 视图先按当前总资产 110000 算 U≈126.92 → 3份 380.77 → 380 元
+    view0 = pa.build_view(st, market, quotes)
+    assert view0["unit"]["a0_mode"] == "auto" and view0["unit"]["a0"] == 110000.0
+    assert view0["plans"][0]["amount"] == 380.0
+    # 自动记账只按本周开始时总资产计一次 U；买入 380 元 / 1.10 份后刷新落盘总资产
+    st, events = pa.process_week(st, market, quotes)
+    t = st["trades"][0]
+    assert t["amount"] == 380.0 and t["date"] == "2026-12-28"
+    assert st["settings"]["a0_mode"] == "auto"
+    assert st["settings"]["initial_asset"] == pytest.approx(110380.0, abs=0.02)
+    # 刷新后的总资产用于下一次视图的 U
+    view1 = pa.build_view(st, market, quotes)
+    assert view1["unit"]["a0"] == pytest.approx(110380.0, abs=0.02)
+    assert view1["unit"]["unit"] == pytest.approx(110380.0 * 0.005 * 12 / 52, abs=0.01)
+
+
+def test_a0_auto_zero_total_warns_without_asking_for_old_fixed_a0():
+    market = mk_market(mk_idx("IDX1", "低估行业", 8.0))
+    st = pa.default_state()
+    view = pa.build_view(st, market, {})
+    assert view["unit"]["a0_mode"] == "auto" and view["unit"]["unit"] == 0.0
+    assert any("A0 自动取当前总资产" in x for x in view["warnings"])
+    assert not any("还没设置每份基数" in x for x in view["warnings"])
+
+
 def test_dca_ammo_source_partial_and_no_ammo():
     idx = mk_idx("IDX1", "低估行业", 8.0)  # k=3 → 350 元
     market = mk_market(idx)
@@ -657,6 +710,19 @@ def test_merge_editable_validation_and_cleanup():
     assert errs6 == [] and merged3["holdings"][0]["index_code"] == "IDX1"
 
 
+def test_merge_editable_a0_mode_validation():
+    st = pa.default_state()
+    assert st["settings"]["a0_mode"] == "auto"
+    st2, errs = pa.merge_editable(st, {"settings": {"a0_mode": "fixed", "initial_asset": 50000}})
+    assert errs == [] and st2["settings"]["a0_mode"] == "fixed"
+    assert st2["settings"]["initial_asset"] == 50000.0
+    st3, errs = pa.merge_editable(st2, {"settings": {"a0_mode": "weird"}})
+    assert any("A0 口径" in e for e in errs)
+    assert st3["settings"]["a0_mode"] == "fixed"
+    st4, errs = pa.merge_editable(st2, {"settings": {"a0_mode": "auto"}})
+    assert errs == [] and st4["settings"]["a0_mode"] == "auto"
+
+
 def test_build_view_warnings_and_empty():
     market = mk_market(
         mk_idx("IDX1", "低估行业", 8.0),
@@ -680,7 +746,7 @@ def test_build_view_warnings_and_empty():
     empty_view = pa.build_view(pa.default_state(), market, {})
     assert empty_view["allocation"]["total"] == 0.0
     assert empty_view["signals"] == [] and empty_view["plans"] == []
-    assert any("每份基数 U" in x for x in empty_view["warnings"])
+    assert any("每份金额 U" in x for x in empty_view["warnings"])
     ulist = {u["code"]: u["held"] for u in empty_view["universe"]}
     assert ulist == {"IDX1": False, "IDX2": False}
     assert {u["code"]: u["fresh"] for u in empty_view["universe"]} == {"IDX1": True, "IDX2": True}

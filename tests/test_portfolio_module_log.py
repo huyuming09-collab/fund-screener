@@ -31,3 +31,13 @@ def test_log_message_does_not_crash_on_httpstatus_args(capsys):
 def test_log_message_ignores_non_api(capsys):
     pm.Handler.log_message(_Dummy(), '"GET /portfolio.html HTTP/1.1" 200 -')
     assert capsys.readouterr().out == ""
+
+
+def test_fix_state_migrates_legacy_a0_mode_only_when_missing():
+    # 旧状态从未填过 A0 → 新默认 auto
+    assert pm._fix_state({"settings": {"initial_asset": 0.0}})["settings"]["a0_mode"] == "auto"
+    # 旧状态填过固定 A0 → 保留 fixed 旧口径
+    assert pm._fix_state({"settings": {"initial_asset": 50000.0}})["settings"]["a0_mode"] == "fixed"
+    # 已显式声明 auto 的不因 initial_asset 被改回 fixed
+    st = pm._fix_state({"settings": {"initial_asset": 50000.0, "a0_mode": "auto"}})
+    assert st["settings"]["a0_mode"] == "auto"
