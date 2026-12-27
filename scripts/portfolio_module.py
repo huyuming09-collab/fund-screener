@@ -18,6 +18,7 @@ import argparse
 import datetime as _dt
 import json
 import os
+import pickle
 import sys
 import threading
 import time
@@ -40,9 +41,11 @@ STATE_FILE = Path(os.environ.get("PORTFOLIO_STATE_FILE") or (ROOT / "data" / "po
 NAV_DIR = Path(os.environ.get("PORTFOLIO_NAV_DIR") or (ROOT / "data" / "cache" / "portfolio_nav"))
 NAV_URL = "http://fund.eastmoney.com/pingzhongdata/{code}.js"
 NAV_ERR_COOLDOWN_SEC = 300.0
+FUND_LIST_FILE = ROOT / "data" / "cache" / "fund_list_all.pkl"
 _LOCK = threading.RLock()
 _MARKET_CACHE: dict = {"mtime": None, "market": None, "mtime_iso": ""}
 _NAV_ERRS: dict[str, tuple[float, str]] = {}
+_FUND_META: dict = {"mtime": None, "map": {}}
 _STATIC = {
     "/": ("portfolio.html", "text/html; charset=utf-8"),
     "/portfolio.html": ("portfolio.html", "text/html; charset=utf-8"),
@@ -113,6 +116,26 @@ def get_market() -> dict:
         market["mtime_iso"] = _dt.datetime.fromtimestamp(mt).astimezone().isoformat(timespec="seconds")
         _MARKET_CACHE.update({"mtime": mt, "market": market, "mtime_iso": market["mtime_iso"]})
         return market
+
+
+def load_fund_meta(code: str) -> dict | None:
+    """从本地全量基金清单取基金名称与类型（pkl 按 mtime 缓存；不联网）。"""
+    code = str(code or "").strip()
+    try:
+        mt = FUND_LIST_FILE.stat().st_mtime
+        if _FUND_META.get("mtime") != mt:
+            raw = pickle.loads(FUND_LIST_FILE.read_bytes())
+            mp = {}
+            for row in raw or []:
+                try:
+                    c = str(row[0])
+                    mp[c] = {"name": str(row[2] or ""), "type": str(row[3] or "") if len(row) > 3 else ""}
+                except Exception:
+                    continue
+            _FUND_META.update({"mtime": mt, "map": mp})
+    except Exception:
+        return None
+    return (_FUND_META.get("map") or {}).get(code)
 
 
 # --------------------------------------------------------------------------- 基金净值
@@ -222,11 +245,41 @@ def lookup_fund(code: str, force: bool = False, ttl_hours: float = 3.0) -> dict:
     if not cache:
         return {"ok": False, "error": f"未取到 {code} 的净值：{err or '无缓存'}"}
     nd, nav = pa._latest_nav(cache)
+    meta = load_fund_meta(code) or {}
+    name = cache.get("name") or meta.get("name") or code
+    try:
+        market = get_market()
+    except Exception:
+        market = {}
+    det = pa.classify_fund(code, name, meta.get("type") or "", market)
     return {
-        "ok": True, "code": code, "name": cache.get("name") or code,
+        "ok": True, "code": code, "name": name,
         "nav": nav, "nav_date": nd, "fetched_at": cache.get("fetched_at"),
         "refresh_error": err,
+        "fund_type": det["fund_type"], "bucket": det["bucket"], "bucket_label": det["bucket_label"],
+        "index_code": det["index_code"], "index_name": det["index_name"], "reason": det["reason"],
     }
+
+
+def handle_classify(payload: dict) -> dict:
+    """批量识别：用本地基金清单的类型/名称和估值库指数（不联网、不写状态）。"""
+    market = get_market()
+    items = (payload or {}).get("items") or []
+    out = []
+    for it in items[:200]:
+        if not isinstance(it, dict):
+            continue
+        code = str(it.get("code") or "").strip()
+        if not (len(code) == 6 and code.isdigit()):
+            continue
+        meta = load_fund_meta(code) or {}
+        name = str(it.get("name") or meta.get("name") or "")
+        ft = meta.get("type") or ""
+        det = pa.classify_fund(code, name, ft, market)
+        row = {"id": it.get("id"), "code": code, "name": name or code}
+        row.update(det)
+        out.append(row)
+    return {"ok": True, "items": out}
 
 
 # --------------------------------------------------------------------------- 业务服务
@@ -422,6 +475,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = _read_json(self)
                 if path == "/api/save":
                     return self._send_json(handle_save(payload))
+                if path == "/api/classify":
+                    return self._send_json(handle_classify(payload))
                 if path == "/api/sell_confirm":
                     return self._send_json(handle_sell_confirm(payload))
                 if path == "/api/trade_undo":

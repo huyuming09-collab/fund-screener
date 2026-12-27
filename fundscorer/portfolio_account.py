@@ -65,8 +65,6 @@ SELL_TRIGGER = 80.0
 SELL_WEEKS = 6
 EPS = 1.0                            # 忽略 1 元以内的再平衡零头
 
-_OVERSEAS_NAME_RE = re.compile(r"港|沪港深|恒生|中概|海外|纳斯达克|标普|MSCI|美国|德国|印度|日经|越南|法国|英国")
-
 DISCLAIMER = "历史业绩不代表未来，以上为本地记账与研究参考，不构成投资建议。"
 
 
@@ -603,101 +601,116 @@ def rebalance_plan(state: dict, allocation: dict, quotes: dict | None = None) ->
     return result
 
 
-# --------------------------------------------------------------------------- 基金挑选 / 低估推荐
+# --------------------------------------------------------------------------- 自动分类 / 指数匹配
 
-def pick_fund(funds: list | None) -> dict | None:
-    """同一指数只推荐 1 只场外基金：优先 A 类、开放申购、未暂停、总费率低、规模大。"""
-    if not funds:
-        return None
-
-    def key(f: dict) -> tuple:
-        cls = str(f.get("cls") or "").upper()
-        cls_rank = 0 if cls in ("A", "") else (3 if cls in ("Y", "E", "I") else 2)
-        status = f.get("purchase_status")
-        open_rank = 0 if status == "开放申购" else (1 if status in (None, "") else 2)
-        susp = 1 if f.get("suspended") else 0
-        fee = f.get("fee_total")
-        fee_v = _num(fee, 9.0) if fee is not None else 9.0
-        scale = _num(f.get("scale_yi"), 0.0)
-        return (susp, open_rank, cls_rank, fee_v, -scale, str(f.get("code") or ""))
-
-    f = sorted(funds, key=key)[0]
-    return {
-        "code": f.get("code"),
-        "name": f.get("name"),
-        "cls": f.get("cls"),
-        "fee_total": f.get("fee_total"),
-        "mgmt_fee": f.get("mgmt_fee"),
-        "custody_fee": f.get("custody_fee"),
-        "purchase_fee": f.get("purchase_fee"),
-        "purchase_status": f.get("purchase_status"),
-        "suspended": bool(f.get("suspended")),
-        "scale_yi": f.get("scale_yi"),
-        "company": f.get("company"),
-    }
+_FUND_INDEX_PREFIXES = (
+    "中证全指", "中证800", "中证500", "中证1000", "中证2000", "中证A500", "中证A50", "中证A800",
+    "中证100", "中证", "国证", "上证", "深证", "沪深", "沪港深", "恒生", "创业板", "科创50",
+    "科创100", "科创板", "北证50", "北证",
+)
+_BOND_NAME_WORDS = ("债券", "纯债", "利率债", "信用债", "中短债", "政金债", "可转债")
+_CASH_NAME_WORDS = ("货币", "现金", "同业存单")
 
 
-def _is_domestic_industry_or_broad(idx: dict) -> bool:
-    if idx.get("type") not in ("宽基", "行业") or idx.get("group") not in ("宽基", "行业"):
-        return False
-    if idx.get("history_label") != "近10年":
-        return False
-    if _OVERSEAS_NAME_RE.search(str(idx.get("name") or "")):
-        return False
-    return True
+def _index_core_name(name: str) -> str:
+    """去掉指数名里的常见编制前缀，供「基金名含指数核心词」的兜底匹配。"""
+    nm = re.sub(r"\s+", "", str(name or ""))
+    for p in _FUND_INDEX_PREFIXES:
+        if nm.startswith(p) and len(nm) > len(p):
+            nm = nm[len(p):]
+            break
+    if nm and not re.fullmatch(r"[A-Za-z]?\d+", nm):
+        return nm
+    return ""
 
 
-def compute_recommendations(market: dict, state: dict, unit: float) -> dict:
-    """低估行业/宽基推荐：A 股行业+宽基、近10年历史、估值日期新鲜、10年综合分位 ≤20。"""
-    indices = market.get("indices") or {}
-    asof = market.get("asof") or ""
-    universe_n = 0
-    candidates: list[dict] = []
-    # 已经映射到指数的持仓
-    held_codes = {h.get("index_code") for h in state.get("holdings") or [] if h.get("index_code")}
+def _match_index(code: str, name: str, indices: dict) -> tuple[dict | None, str]:
+    """先用指数估值数据里的候选基金代码直接匹配，再用基金名包含指数名/核心词匹配。"""
+    norm = re.sub(r"\s+", "", str(name or ""))
     for idx in indices.values():
-        if not _is_domestic_industry_or_broad(idx):
+        for f in idx.get("funds") or []:
+            if str(f.get("code") or "") == str(code or ""):
+                return idx, "candidate"
+    if not norm:
+        return None, ""
+    cands: list[tuple[int, dict]] = []
+    for idx in indices.values():
+        full = re.sub(r"\s+", "", str(idx.get("name") or ""))
+        if len(full) < 2:
             continue
-        universe_n += 1
-        p = idx.get("comp_pct")
-        if p is None or not is_fresh(idx, asof):
-            continue
-        if _num(p, 999.0) > 20.0:
-            continue
-        k = buy_tier(p)
-        amt = dca_amount(k, unit)
-        fund = pick_fund(idx.get("funds") or [])
-        candidates.append({
-            "code": idx["code"],
-            "name": idx.get("name") or idx["code"],
-            "type": idx.get("type") or "",
-            "group": idx.get("group") or "",
-            "comp_pct": round(_num(p), 2),
-            "valuation_date": idx.get("valuation_date") or "",
-            "history_label": idx.get("history_label") or "",
-            "method_label": idx.get("method_label") or "",
-            "k": k,
-            "raw_amount": amt["raw"],
-            "amount": amt["amount"],
-            "held": idx["code"] in held_codes,
-            "fund": fund,
-        })
-    candidates.sort(key=lambda c: (c["comp_pct"], 0 if c["type"] == "宽基" else 1, c["name"]))
-    for i, c in enumerate(candidates, start=1):
-        c["rank"] = i
-    bands = {
-        "le5": sum(1 for c in candidates if c["comp_pct"] <= 5.0),
-        "le10": sum(1 for c in candidates if c["comp_pct"] <= 10.0),
-        "le15": sum(1 for c in candidates if c["comp_pct"] <= 15.0),
-        "le20": sum(1 for c in candidates if c["comp_pct"] <= 20.0),
-    }
+        score = 0
+        if full in norm:
+            score = 1000 + len(full)
+        else:
+            core = _index_core_name(full)
+            if core and len(core) >= 2 and core in norm:
+                score = len(core)
+        if score:
+            cands.append((score, idx))
+    cands.sort(key=lambda t: (-t[0], str(t[1].get("code") or "")))
+    if not cands:
+        return None, ""
+    if len(cands) > 1 and cands[0][0] == cands[1][0]:
+        return None, "ambiguous"
+    return cands[0][1], "name"
+
+
+def classify_fund(code: str, name: str, fund_type: str, market: dict | None) -> dict:
+    """按基金名和基金类型推断分类；指数型基金再按名称/候选清单匹配跟踪指数。
+
+    返回 bucket / index_code / fund_type / reason。识别结果只作表单预填，用户可手动改。
+    """
+    name = str(name or "").strip()
+    ft = str(fund_type or "").strip()
+    nm = re.sub(r"\s+", "", name)
+    matched: dict | None = None
+    via = ""
+    if nm:
+        matched, via = _match_index(code, name, (market or {}).get("indices") or {})
+
+    if "自由现金流" in nm:
+        bucket, why = "fcf", "名称含「自由现金流」→ 自由现金流底仓"
+    elif "红利低波" in nm:
+        bucket, why = "dividend", "名称含「红利低波」→ 红利低波底仓"
+    elif "价值100" in nm:
+        bucket, why = "value100", "名称含「价值100」→ 国证价值100底仓"
+    elif ft:
+        if ft.startswith("货币型"):
+            bucket, why = "ammo_cash", f"基金类型「{ft}」→ 弹药·债券基金"
+        elif ft.startswith("债券型") or ft == "指数型-固收":
+            bucket, why = "bond", f"基金类型「{ft}」→ 债券底仓"
+        elif ft.startswith("指数型"):
+            bucket, why = "ammo_index", f"基金类型「{ft}」→ 弹药·已投指数"
+        else:
+            bucket, why = "ammo_active", f"基金类型「{ft}」→ 弹药·主动权益"
+    elif any(w in nm for w in _BOND_NAME_WORDS):
+        bucket, why = "bond", "名称含债券关键词 → 债券底仓（无类型信息）"
+    elif any(w in nm for w in _CASH_NAME_WORDS):
+        bucket, why = "ammo_cash", "名称含货币/现金关键词 → 弹药·债券基金（无类型信息）"
+    elif any(w in nm.upper() for w in ("指数", "ETF", "联接")):
+        bucket, why = "ammo_index", "名称含指数/ETF关键词 → 弹药·已投指数（无类型信息）"
+    else:
+        bucket, why = "ammo_active", "无类型信息，默认归入弹药·主动权益，请手动确认"
+
+    index_code = None
+    index_name = None
+    if bucket == "ammo_index":
+        if matched:
+            index_code = matched.get("code")
+            index_name = matched.get("name") or index_code
+            why += f"；匹配指数「{index_name}」（{'候选基金清单' if via == 'candidate' else '名称匹配'}）"
+        elif via == "ambiguous":
+            why += "；指数名匹配到多个候选，请手动选择跟踪指数"
+        else:
+            why += "；指数库未匹配到，请手动选择跟踪指数"
     return {
-        "criteria": "A股行业+宽基 · 近10年历史 · 估值日期新鲜 · 10年综合分位 ≤ 20；"
-                    "每只指数只列 1 只参考场外基金（优先 A 类/开放申购/低费率）。",
-        "universe_n": universe_n,
-        "n": len(candidates),
-        "bands": bands,
-        "candidates": candidates,
+        "fund_type": ft,
+        "bucket": bucket,
+        "bucket_label": BUCKET_LABELS.get(bucket, bucket),
+        "index_code": index_code,
+        "index_name": index_name,
+        "matched_by": via if bucket == "ammo_index" and matched else "",
+        "reason": why,
     }
 
 
@@ -1346,28 +1359,17 @@ def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
     # 缺净值
     for m in allocation.get("missing") or []:
         warnings.append(f"缺少最新净值，暂未计入总资产：{m.get('name')}（{m.get('code')}）")
-    # 同一大类多只
+    # 同一大类/同一指数下多只基金都可以（按金额合计），不当作警告刷屏。
     by_bucket: dict[str, list] = {b: [] for b in BUCKETS}
     for h in state.get("holdings") or []:
         if h.get("bucket") in by_bucket:
             by_bucket[h["bucket"]].append(h)
-    for b in ("dividend", "fcf", "value100", "bond", "ammo_active"):
-        if len(by_bucket[b]) > 1:
-            warnings.append(f"「{BUCKET_LABELS[b]}」现持有 {len(by_bucket[b])} 只基金；同一类只保留 1 只即可，请自行合并/删除。")
-    # 同指数多只 / 未绑定指数
-    by_index: dict[str, list] = {}
-    for h in by_bucket["ammo_index"]:
-        ic = h.get("index_code")
-        if not ic:
-            warnings.append(f"{h.get('name')}（{h.get('code')}）在「弹药·已投指数」但未绑定跟踪指数，无法给买卖信号。")
-        else:
-            by_index.setdefault(str(ic), []).append(h)
-    for ic, hs in by_index.items():
-        if len(hs) > 1:
-            names = "、".join(f"{h.get('name')}({h.get('code')})" for h in hs)
-            warnings.append(f"同一指数 {ic} 下持有多只基金：{names}；信号按该指数合计计算，建议同一指数只保留 1 只。")
+    # 未绑定指数合并成一条可操作的提示，避免逐只刷屏
+    unbound = [h for h in by_bucket["ammo_index"] if not h.get("index_code")]
+    if unbound:
+        warnings.append(f"有 {len(unbound)} 条「弹药·已投指数」持仓未绑定跟踪指数，已跳过买卖信号；可在「持仓」页点「识别未绑定」。")
     if unit <= 0:
-        warnings.append("尚未设置启用时总资产 A0（或自定义每份基数 U），定投金额暂时无法计算。")
+        warnings.append("还没设置每份基数 U（到「更多」填启用的总资产 A0，或自定义 U），金额暂时无法换算。")
     if not asof:
         warnings.append("未读到估值数据（web/data.js 缺失或格式异常）。")
     # 同一指数重复 active 计划（理论上保存校验会拦住）
@@ -1400,12 +1402,13 @@ def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
     ))
 
     plan_views = [_plan_view(p, state, market, quotes, unit) for p in state.get("plans") or []]
-    recs = compute_recommendations(market, state, unit)
+    held_index_codes = {str(h.get("index_code")) for h in state.get("holdings") or [] if h.get("index_code")}
     universe = [{
         "code": idx["code"], "name": idx.get("name") or idx["code"],
         "type": idx.get("type") or "", "group": idx.get("group") or "",
         "comp_pct": idx.get("comp_pct"), "history_label": idx.get("history_label") or "",
         "valuation_date": idx.get("valuation_date") or "",
+        "held": idx["code"] in held_index_codes,
     } for idx in indices.values()]
     universe.sort(key=lambda x: (x["type"] or "", x["name"]))
 
@@ -1424,7 +1427,6 @@ def build_view(state: dict, market: dict, quotes: dict | None) -> dict:
         "warnings": warnings,
         "signals": signals,
         "plans": plan_views,
-        "recommendations": recs,
         "universe": universe,
         "trades": trades,
         "sell_plans": state.get("sell_plans") or {},
@@ -1606,6 +1608,23 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
             ah = hmap.get(aid)
             if ah is None or ah.get("bucket") != "ammo_cash":
                 p["ammo_holding_id"] = None
+    # 添加「弹药·已投指数」持仓时，可一并创建定投计划（前端传 auto_plan_holding_id）。
+    auto_hid = str(payload.get("auto_plan_holding_id") or "")
+    if auto_hid:
+        ah = hmap.get(auto_hid)
+        ic = str((ah or {}).get("index_code") or "")
+        if ah and ah.get("bucket") == "ammo_index" and ic:
+            has_same = any(p.get("holding_id") == auto_hid and p.get("index_code") == ic
+                           for p in st.get("plans") or [])
+            has_active = any(p.get("active", True) and p.get("index_code") == ic
+                             for p in st.get("plans") or [])
+            if not has_same and not has_active:
+                st.setdefault("plans", []).append({
+                    "id": new_id("p"), "holding_id": auto_hid, "index_code": ic,
+                    "source": "external", "ammo_holding_id": None, "active": True,
+                    "start_asof": str(payload.get("auto_plan_asof") or "")[:10],
+                    "created_at": now_iso(), "note": "",
+                })
     st["updated_at"] = now_iso()
     return st, errs
 

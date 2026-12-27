@@ -257,55 +257,39 @@ def test_rebalance_window_quarters():
     assert w5["due"] is True and w5["quarter"] == "2026Q1"
 
 
-# --------------------------------------------------------------------------- 基金推荐
+# --------------------------------------------------------------------------- 基金自动识别
 
-def test_pick_fund_rank():
-    funds = [
-        {"code": "1", "cls": "C", "fee_total": 0.004, "purchase_status": "开放申购", "suspended": False, "scale_yi": 10},
-        {"code": "2", "cls": "A", "fee_total": 0.006, "purchase_status": "开放申购", "suspended": False, "scale_yi": 5},
-        {"code": "3", "cls": "A", "fee_total": 0.006, "purchase_status": "开放申购", "suspended": False, "scale_yi": 20},
-        {"code": "4", "cls": "A", "fee_total": 0.001, "purchase_status": "暂停申购", "suspended": False, "scale_yi": 50},
-        {"code": "5", "cls": "A", "fee_total": 0.001, "purchase_status": "开放申购", "suspended": True, "scale_yi": 50},
-    ]
-    assert pa.pick_fund(funds)["code"] == "3"
-    assert pa.pick_fund([]) is None
-    # 没有 A 类时退回开放申购的其他类别（C 优于 Y/E）
-    funds2 = [
-        {"code": "10", "cls": "Y", "fee_total": 0.002, "purchase_status": "开放申购", "suspended": False, "scale_yi": 1},
-        {"code": "11", "cls": "C", "fee_total": 0.006, "purchase_status": "开放申购", "suspended": False, "scale_yi": 1},
-    ]
-    assert pa.pick_fund(funds2)["code"] == "11"
-
-
-def test_recommendations_filter_and_rank():
-    fund_a = {"code": "016043", "name": "A类基金", "cls": "A", "fee_total": 0.0055,
-              "purchase_status": "开放申购", "suspended": False, "scale_yi": 1.3}
-    fund_c = {"code": "016044", "name": "C类基金", "cls": "C", "fee_total": 0.0095,
-              "purchase_status": "开放申购", "suspended": False, "scale_yi": 1.9}
+def test_classify_fund_by_name_and_type():
     market = mk_market(
-        mk_idx("IDX_A", "中证证券30", 8.0, funds=[fund_c, fund_a]),
-        mk_idx("IDX_B", "沪深300", 3.0, type_="宽基", group="宽基", funds=[]),
-        mk_idx("IDX_C", "高估行业", 25.0, funds=[fund_a]),
-        mk_idx("IDX_D", "短历史", 2.0, hist="近5年", funds=[fund_a]),
-        mk_idx("IDX_E", "海外行业", 1.0, group="海外", funds=[fund_a]),
-        mk_idx("IDX_F", "策略指数", 1.0, type_="策略", group="策略", funds=[fund_a]),
-        mk_idx("IDX_G", "过期指数", 2.0, vdate="2026-12-01", funds=[fund_a]),
-        mk_idx("IDX_H", "中概互联50", 2.0, funds=[fund_a]),
+        mk_idx("IDX_B", "中证500", 20.0, funds=[{"code": "025497", "name": "候选基金"}]),
+        mk_idx("CSI930955", "中证红利低波动100", 20.0, type_="策略", group="策略"),
     )
-    st = mk_state([fund_h("h1", "110020", "ammo_index", 100, "IDX_A")])
-    unit = pa.unit_amount(st["settings"])
-    recs = pa.compute_recommendations(market, st, unit)
-    assert recs["universe_n"] == 4  # A,B,C,G 满足 行业/宽基 + 国内 + 近10年；H 名称含中概被剔除
-    codes = [c["code"] for c in recs["candidates"]]
-    assert codes == ["IDX_B", "IDX_A"]  # p=3 在前；p=8 在后
-    assert recs["n"] == 2
-    assert recs["bands"] == {"le5": 1, "le10": 2, "le15": 2, "le20": 2}
-    b, a = recs["candidates"]
-    assert b["type"] == "宽基" and b["held"] is False and b["fund"] is None
-    assert a["held"] is True
-    assert a["fund"]["code"] == "016043"
-    assert a["k"] == 3 and a["amount"] == 350.0 and a["raw_amount"] == pytest.approx(346.15)
-    assert b["k"] == 5 and b["amount"] == 580.0
+    # 名称优先：即使类型是指数型，红利低波/自由现金流也归固定底仓
+    d = pa.classify_fund("016043", "某某中证红利低波动100指数发起式A", "指数型-股票", market)
+    assert d["bucket"] == "dividend" and d["index_code"] is None
+    d = pa.classify_fund("023917", "某某中证自由现金流指数A", "指数型-股票", market)
+    assert d["bucket"] == "fcf"
+    # 候选基金清单直接绑定指数
+    d = pa.classify_fund("025497", "某某中证A500指数A", "指数型-股票", market)
+    assert d["bucket"] == "ammo_index" and d["index_code"] == "IDX_B" and d["matched_by"] == "candidate"
+    # 类型兜底
+    assert pa.classify_fund("110017", "某某债券A", "债券型-长债", market)["bucket"] == "bond"
+    assert pa.classify_fund("110015", "某某新兴成长混合A", "混合型-偏股", market)["bucket"] == "ammo_active"
+    assert pa.classify_fund("000009", "某某货币A", "货币型-普通货币", market)["bucket"] == "ammo_cash"
+    # 没有匹配指数时让用户手选，不猜
+    d = pa.classify_fund("000001", "某某中证A500指数A", "指数型-股票", mk_market())
+    assert d["bucket"] == "ammo_index" and d["index_code"] is None
+    # 无类型信息时按名称关键词判断
+    d = pa.classify_fund("110017", "某某纯债债券A", "", market)
+    assert d["bucket"] == "bond"
+
+
+def test_classify_fund_ambiguous_index_is_not_guessed():
+    market = mk_market(
+        mk_idx("IDX_A", "中证A500", 20.0), mk_idx("IDX_B", "国证A500", 20.0))
+    d = pa.classify_fund("000001", "某某A500指数A", "指数型-股票", market)
+    assert d["bucket"] == "ammo_index" and d["index_code"] is None
+    assert "手动" in d["reason"]
 
 
 # --------------------------------------------------------------------------- 定投自动记账
@@ -615,16 +599,18 @@ def test_build_view_warnings_and_empty():
     view = pa.build_view(st, market, quotes)
     w = view["warnings"]
     assert any("缺少最新净值" in x and "025497" in x for x in w)
-    assert any("债券底仓" in x and "2 只" in x for x in w)
+    # 同一大类多只基金不告警（按金额合计即可），避免提示刷屏
+    assert not any("只基金" in x or "只保留 1 只" in x for x in w)
     assert any("未绑定跟踪指数" in x for x in w)
-    assert any("尚未设置启用时总资产" not in x for x in w) or True  # A0 已设
+    assert not any("每份基数" in x for x in w)  # A0 已设
     assert view["allocation"]["missing"][0]["code"] == "025497"
     # 空状态不应报错
     empty_view = pa.build_view(pa.default_state(), market, {})
     assert empty_view["allocation"]["total"] == 0.0
     assert empty_view["signals"] == [] and empty_view["plans"] == []
-    assert any("尚未设置启用时总资产" in x for x in empty_view["warnings"])
-    assert empty_view["recommendations"]["candidates"][0]["code"] == "IDX1"
+    assert any("每份基数 U" in x for x in empty_view["warnings"])
+    ulist = {u["code"]: u["held"] for u in empty_view["universe"]}
+    assert ulist == {"IDX1": False, "IDX2": False}
 
 
 def test_unit_tiers_and_view_quarter_metadata():
@@ -640,7 +626,36 @@ def test_unit_tiers_and_view_quarter_metadata():
     sig = view["signals"][0]
     assert sig["status"] == "buy" and sig["k"] == 3 and sig["amount"] == 350.0
     assert "已设定投计划" in sig["message"]
-    # 默认 sorted 推荐：标准指数（IDX1 p=8）
-    assert view["recommendations"]["n"] == 1
-    # universe 包含所有指数
+    # universe 包含所有指数，并标出已添加；不再给未添加指数出买卖建议
     assert {u["code"] for u in view["universe"]} == {"IDX1"}
+    assert view["universe"][0]["held"] is True
+    assert "recommendations" not in view
+
+
+def test_merge_editable_auto_plan_when_adding_index_holding():
+    existing = pa.default_state()
+    holdings = [fund_h("h1", "025497", "ammo_index", 10.0, "IDX1")]
+    merged, errs = pa.merge_editable(existing, {
+        "holdings": holdings, "plans": [],
+        "auto_plan_holding_id": "h1", "auto_plan_asof": "2026-12-25T00:00:00",
+    })
+    assert errs == []
+    assert len(merged["plans"]) == 1
+    p = merged["plans"][0]
+    assert p["holding_id"] == "h1" and p["index_code"] == "IDX1"
+    assert p["source"] == "external" and p["active"] is True
+    assert p["start_asof"] == "2026-12-25"
+
+    # 同一指数已有活跃计划 → 不重复创建
+    merged2, errs2 = pa.merge_editable(merged, {
+        "holdings": holdings, "plans": merged["plans"],
+        "auto_plan_holding_id": "h1", "auto_plan_asof": "2026-12-25",
+    })
+    assert errs2 == [] and len(merged2["plans"]) == 1
+
+    # 非指数基金不建计划
+    merged3, errs3 = pa.merge_editable(existing, {
+        "holdings": [fund_h("hb", "110020", "bond", 100.0)],
+        "plans": [], "auto_plan_holding_id": "hb", "auto_plan_asof": "2026-12-25",
+    })
+    assert errs3 == [] and merged3["plans"] == []

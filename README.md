@@ -119,7 +119,7 @@ fundscorer/
   indexfund.py    🟢 活跃：债券指数基金评估与单列「债指」榜。由 config.INDEX["enabled"] 总开关控制（现为 True，
                   v5.12 单列上线、现行 v5.23 久期三档制，见 docs/17）；置 False 时 universe 排除指数型、
                   F10 复判跳过、pipeline 不走指数候选分支；代码与测试均保留，可随时关回
-  portfolio_account.py  🟢 独立本地模块（纯逻辑）：持仓与定投参考——配置比例、周频低估定投、高估 6 周清、季度再平衡、低估推荐（见 docs/50）
+  portfolio_account.py  🟢 独立本地模块（纯逻辑）：持仓与定投参考——配置比例、周频低估定投、高估 6 周清、季度再平衡；添加持仓按名称/类型自动识别分类与指数并自动建计划；指数估值只读（见 docs/50）
   backtest.py     ⚙ 研究脚本：历史回测与因素分析（原 docs/05 已删，证据存 data/backtest_ic*.csv，见 docs/14 §3.3），不接入周更主链
   backtest2.py    ⚙ 研究脚本：目标函数预注册回测（docs/06 不入库，存本机 运营/素材库/方法论/），依赖 backtest.py 的面板，不接入主链
   sources/        外部一次性采集：amac_nonmoney.py（非货规模）、company_scale.py（公司非货规模映射）

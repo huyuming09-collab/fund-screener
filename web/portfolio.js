@@ -2,8 +2,7 @@
   'use strict';
 
   var S = { state: null, view: null, loading: true, lastSync: null };
-  var UI = { recAll: false, settingsDirty: false, tab: 'overview', modal: null };
-  var REC_LIMIT = 15;
+  var UI = { valFilter: 'all', settingsDirty: false, tab: 'overview', modal: null };
   var TABS = ['overview', 'holdings', 'plans', 'recs', 'more'];
 
   var SIGNAL_CLASS = {
@@ -189,8 +188,7 @@
   function renderFooter() {
     var fd = (S.view && S.view.data) || {};
     $('#footer').textContent = '数据基准 ' + (fd.asof || '—') + ' · 最近同步 ' + (S.lastSync ? fmtTime(S.lastSync) : '—')
-      + ' · ' + ((S.view && S.view.disclaimer) || '历史业绩不代表未来，不构成投资建议。')
-      + ' · 本地记账参考，不改变生产评分、榜单与导出。';
+      + ' · 历史业绩不代表未来，不构成投资建议。';
   }
 
   // ------------------------------------------------------------------ 总览
@@ -207,131 +205,100 @@
     var hs = st.holdings || [], total = a.total || 0;
     var rowBy = {};
     (a.rows || []).forEach(function (r) { rowBy[r.bucket] = r; });
-    var missingN = (a.missing || []).length;
 
     if (!hs.length) {
-      $('#secOverview').innerHTML = '<div class="hero card"><div class="hero-main"><div class="eyebrow">总资产</div>'
-        + '<div class="hero-num">¥' + fmtMoney(total) + '</div><div class="hero-meta">还没有持仓记录</div></div></div>'
-        + '<div class="card start"><h2>三步开始</h2><ol>'
-        + '<li><b>添加持仓</b>：基金代码、份额（或当前市值）和分类。固定底仓与灵活弹药各归各位。</li>'
-        + '<li><b>填写 A0</b>：启用时的总资产。每份 U = A0 × 0.5% × 12 ÷ 52，再按估值分位买 1–5 份。</li>'
-        + '<li><b>每周同步</b>：低估值按周定投；首次 ≥80 分后 6 周卖出；固定底仓只在季末再平衡。</li></ol>'
-        + '<div class="quick-actions"><button type="button" class="btn primary" data-action="switch-tab" data-tab="holdings">＋ 添加持仓</button>'
-        + '<button type="button" class="btn ghost" data-action="switch-tab" data-tab="more">设置 A0</button></div></div>';
+      $('#secOverview').innerHTML = '<div class="card start"><h2>还没有持仓</h2>'
+        + '<p>输入基金代码，系统会自动识别分类和跟踪指数。指数基金保存时会同时创建定投计划。</p>'
+        + '<div class="quick-actions"><button type="button" class="btn primary" data-action="switch-tab" data-tab="holdings">＋ 添加持仓</button></div></div>';
       return;
     }
 
     var html = '<div class="hero card"><div class="hero-main"><div class="eyebrow">总资产</div>'
       + '<div class="hero-num">¥' + fmtMoney(total) + '</div>'
-      + '<div class="hero-meta">' + hs.length + ' 条持仓' + (missingN ? ' · ' + missingN + ' 条缺净值未计入' : '') + '</div></div>'
+      + '<div class="hero-meta">' + hs.length + ' 条持仓' + ((a.missing || []).length ? ' · ' + a.missing.length + ' 条缺净值' : '') + '</div></div>'
       + '<div class="hero-split">'
       + '<div class="split"><span class="split-k">股票权益</span><div class="split-v">' + fmtPct(a.equity_weight, 1) + '</div><div class="split-a">¥' + fmtMoney(a.equity_amount) + '</div></div>'
-      + '<div class="split"><span class="split-k">债券与压舱</span><div class="split-v">' + fmtPct(a.defensive_weight, 1) + '</div><div class="split-a">¥' + fmtMoney(a.defensive_amount) + '</div></div>'
+      + '<div class="split"><span class="split-k">防御</span><div class="split-v">' + fmtPct(a.defensive_weight, 1) + '</div><div class="split-a">¥' + fmtMoney(a.defensive_amount) + '</div></div>'
       + '</div></div>';
 
-    // 仓位结构：固定底仓 / 灵活弹药
-    var fixedRows = '';
-    ['bond', 'dividend', 'fcf', 'value100'].forEach(function (b) {
+    var rowsHtml = '';
+    ['bond', 'dividend', 'fcf', 'value100', 'ammo_index', 'ammo_active', 'ammo_cash'].forEach(function (b) {
       var r = rowBy[b];
-      if (!r) return;
-      var rule, dev;
+      if (!r || (!r.count && !r.amount)) return;
+      var ref = '灵活';
       if (b === 'bond') {
-        rule = '下限 10% · 只补不卖';
-        if (!(total > 0)) dev = '<span class="muted">—</span>';
-        else if (a.bond.deficit > 0.005) dev = '<span class="dev warn">低于下限 ¥' + fmtMoney(a.bond.deficit) + '</span>';
-        else dev = '<span class="dev ok">高于下限 ' + fmtSignedPp(r.deviation_pp, 1) + '</span>';
-      } else {
-        rule = '目标 ' + Math.round(r.target_weight * 100) + '%';
-        var diff = r.diff_amount == null ? 0 : r.diff_amount;
-        if (!(total > 0)) dev = '<span class="muted">—</span>';
-        else if (Math.abs(diff) <= 1) dev = '<span class="dev ok">接近目标</span>';
-        else if (diff > 0) dev = '<span class="dev warn">超配 ' + fmtSignedPp(r.deviation_pp, 1) + '</span>';
-        else dev = '<span class="dev info">低配 ' + fmtSignedPp(r.deviation_pp, 1) + '</span>';
-      }
-      fixedRows += allocRow(esc(r.label), rule, r.amount, r.weight, dev);
-    });
-    var ammoRows = '';
-    ['ammo_index', 'ammo_active', 'ammo_cash'].forEach(function (b) {
-      var r = rowBy[b];
-      if (!r) return;
-      var rule = b === 'ammo_index' ? '指数基金 · 按信号' : (b === 'ammo_active' ? '主动权益 · 不自动交易' : '债券基金 · 定投 / 补仓来源');
-      ammoRows += allocRow(esc(r.label), rule, r.amount, r.weight, null);
-    });
-
-    html += '<div class="card">' + head('仓位结构', '固定底仓 40% + 灵活弹药 60% 参考；弹药不强制平衡。', '')
-      + '<div class="alloc-grid">'
-      + '<div class="alloc-group fixed"><div class="alloc-head"><div><h3>固定底仓</h3><span class="ah-note">目标 40% · 季末再平衡</span></div>'
-      + '<div class="ah-val"><b>' + fmtPct(a.fixed_weight, 1) + '</b><span>¥' + fmtMoney(a.fixed_amount) + '</span></div></div>'
-      + fixedRows + '<p class="group-note">偏离目标超过 ¥1 时，季末提示窗口再平衡；债券只补不卖。</p></div>'
-      + '<div class="alloc-group ammo"><div class="alloc-head"><div><h3>灵活弹药</h3><span class="ah-note">参考 60% · 不强制平衡</span></div>'
-      + '<div class="ah-val"><b>' + fmtPct(a.ammo.weight, 1) + '</b><span>¥' + fmtMoney(a.ammo.amount) + '</span></div></div>'
-      + ammoRows + '<p class="group-note">没有单独现金：弹药就是放在债券基金和股票基金里的钱。</p></div>'
-      + '</div>';
-
-    // 季度再平衡（仅固定底仓）
-    var done = st.settings.quarter_done === q.quarter;
-    var qBadge = q.due
-      ? '<span class="badge ' + (done ? 'green' : 'amber') + '">' + esc(q.window || '') + (done ? ' · 已完成' : '') + '</span>'
-      : '<span class="badge gray">' + esc(q.window || '不在窗口') + '</span>';
-    html += '<div class="quarter"><div class="quarter-head"><h3>季度再平衡</h3>' + qBadge + '</div>';
-    if (!(rb.rows && rb.rows.length)) {
-      html += '<p class="inline-empty">' + (total > 0 ? '固定仓偏离均在 ¥1 内，本季无需调整。' : '暂无可计算市值的持仓。') + '</p>';
-    } else {
-      html += '<div class="table-wrap"><table><thead><tr><th>操作</th><th>类别</th><th class="num">金额</th><th>说明</th></tr></thead><tbody>';
-      rb.rows.forEach(function (r) {
-        if (r.side === 'sell') {
-          html += '<tr><td><span class="badge red">卖出</span></td><td>' + esc(r.label) + '</td><td class="num">¥' + fmtMoney(r.amount) + '</td>'
-            + '<td>' + esc(r.reason) + (r.holding_ids && r.holding_ids.length ? ' · 涉及 ' + r.holding_ids.length + ' 只持仓' : ' · 当前无持仓') + '</td></tr>';
-        } else {
-          var unfilled = r.unfilled || 0;
-          html += '<tr><td>' + (r.amount > 0 ? '<span class="badge green">买入</span>' : '<span class="badge amber">资金不足</span>') + '</td>'
-            + '<td>' + esc(r.label) + '</td><td class="num">' + (r.amount > 0 ? '¥' + fmtMoney(r.amount) : '—') + '</td>'
-            + '<td>' + esc(r.reason) + (unfilled > 0 ? '<div class="cell-sub">未满足 ¥' + fmtMoney(unfilled) + '</div>' : '') + '</td></tr>';
+        ref = total > 0 && a.bond.deficit > 0.005 ? '低于下限 ¥' + fmtMoney(a.bond.deficit) : '下限 ' + Math.round(r.target_weight * 100) + '%';
+      } else if (r.target_weight != null) {
+        ref = '目标 ' + Math.round(r.target_weight * 100) + '%';
+        if (total > 0 && Math.abs(r.diff_amount || 0) > 1) {
+          ref += ' · ' + (r.diff_amount > 0 ? '高于目标 ' : '低于目标 ') + Math.abs(r.deviation_pp).toFixed(1) + 'pp';
         }
-      });
-      html += '</tbody></table></div>';
-      html += '<p class="fine">可用资金：弹药·债券基金 <b>¥' + fmtMoney(rb.cash_available) + '</b> + 计划卖出 <b>¥' + fmtMoney(rb.sells_total) + '</b> = <b>¥' + fmtMoney(rb.funding_total) + '</b>；计划买入 <b>¥' + fmtMoney(rb.buys_total) + '</b>；剩余 <b>¥' + fmtMoney(rb.cash_remaining) + '</b>'
-        + (rb.unfunded_total > 0.005 ? '；资金不足未满足 <b>¥' + fmtMoney(rb.unfunded_total) + '</b>' : '') + '。</p>';
-    }
+      }
+      rowsHtml += '<tr><td>' + esc(r.label) + '</td><td class="num">¥' + fmtMoney(r.amount) + '</td>'
+        + '<td class="num">' + fmtPct(r.weight, 1) + '</td><td>' + ref + '</td></tr>';
+    });
+    html += '<div class="card">' + head('资产分布', '固定底仓季末再平衡；弹药不设目标。', '')
+      + '<div class="table-wrap"><table><thead><tr><th>分类</th><th class="num">市值</th><th class="num">占比</th><th>参考</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div></div>';
+
+    var done = st.settings.quarter_done === q.quarter;
     if (q.due && total > 0) {
+      html += '<div class="card"><div class="quarter-head"><h3>季度再平衡</h3><span class="badge ' + (done ? 'green' : 'amber') + '">' + esc(q.window || q.quarter) + (done ? ' · 已完成' : '') + '</span></div>';
+      if (!(rb.rows && rb.rows.length)) {
+        html += '<p class="inline-empty">固定仓偏离均在 ¥1 内，本季无需调整。</p>';
+      } else {
+        html += '<div class="table-wrap"><table><thead><tr><th>操作</th><th>类别</th><th class="num">金额</th><th>说明</th></tr></thead><tbody>';
+        rb.rows.forEach(function (r) {
+          var op = r.side === 'sell' ? '<span class="badge red">卖出</span>' : (r.amount > 0 ? '<span class="badge green">买入</span>' : '<span class="badge amber">资金不足</span>');
+          html += '<tr><td>' + op + '</td><td>' + esc(r.label) + '</td><td class="num">' + (r.amount > 0 ? '¥' + fmtMoney(r.amount) : '—') + '</td><td>' + esc(r.reason || '') + '</td></tr>';
+        });
+        html += '</tbody></table></div>';
+      }
       html += '<div class="btn-row">';
-      if (done) html += '<button type="button" class="btn ghost small" data-action="quarter-reopen">重新打开本季再平衡</button>';
-      else html += '<button type="button" class="btn primary small" data-action="quarter-done">标记 ' + esc(q.quarter) + ' 已再平衡</button>';
-      html += '</div>';
+      if (done) html += '<button type="button" class="btn ghost small" data-action="quarter-reopen">重新打开</button>';
+      else html += '<button type="button" class="btn primary small" data-action="quarter-done">标记 ' + esc(q.quarter) + ' 已完成</button>';
+      html += '</div></div>';
     }
-    html += '</div></div>';
     $('#secOverview').innerHTML = html;
   }
 
   // ------------------------------------------------------------------ 本周操作
+  function signalShortText(s) {
+    switch (s.status) {
+      case 'buy': return '本周买 ' + s.k + ' 份 · ¥' + fmtMoney(s.amount, 0) + (s.has_plan ? '' : '（未设计划）');
+      case 'sell_pending': return '第 ' + s.week_no + '/6 周 · 卖 ¥' + fmtMoney(s.slice);
+      case 'sell_paused': return '卖出暂停，剩余 ' + s.left + ' 次';
+      case 'sell_start': return '将生成 6 周卖出计划';
+      case 'sell_done': return '6 周卖出已完成';
+      case 'hold': return '不买不卖';
+      case 'stale': return '估值过期，不出信号';
+      default: return '暂无信号';
+    }
+  }
+
   function renderSignals() {
     var v = S.view, sigs = v.signals || [];
-    var html = '<div class="card">' + head('本周操作', '只针对「弹药·已投指数」：p ≤ 20 按档定投，首次 p ≥ 80 后分 6 周卖出；固定底仓按季处理。', '');
+    var html = '<div class="card">' + head('本周操作', '只对已添加的指数基金生效。', '');
     if (!sigs.length) {
-      html += '<div class="empty">暂无需要跟踪的指数。添加并绑定「弹药·已投指数」持仓，或新建定投计划后，这里会显示买卖提示。'
+      html += '<div class="empty">还没有绑定指数的持仓。添加指数基金后会自动出现在这里。'
         + '<button type="button" class="btn small ghost" data-action="open-add-holding">＋ 添加持仓</button></div></div>';
       $('#secSignals').innerHTML = html;
       return;
     }
     sigs.forEach(function (s) {
       var cls = SIGNAL_CLASS[s.status] || 'gray';
-      var heldText = (s.holdings && s.holdings.length)
-        ? s.holdings.map(function (h) { return esc(h.name) + ' ¥' + fmtMoney(h.value); }).join('、')
-        : '暂无对应持仓';
       var btn = '';
       if (s.status === 'sell_pending') {
         btn = '<button type="button" class="btn small danger" data-action="sell-confirm" data-index="' + esc(s.index_code) + '">记录本周已卖 ¥' + fmtMoney(s.slice) + '</button>';
       } else if (s.status === 'buy' && !s.has_plan) {
-        btn = '<button type="button" class="btn small primary" data-action="new-plan-for-index" data-index="' + esc(s.index_code) + '">新建定投计划</button>';
+        btn = '<button type="button" class="btn small primary" data-action="new-plan-for-index" data-index="' + esc(s.index_code) + '">设计划</button>';
       }
       html += '<div class="signal-item"><div class="signal-main">'
         + '<div class="signal-title"><b>' + esc(s.index_name) + '</b> <span class="code">' + esc(s.index_code) + '</span> '
-        + (s.type ? '<span class="tag">' + esc(s.type) + '</span> ' : '')
         + '<span class="badge ' + cls + '">' + esc(s.status_label) + '</span>'
         + '<span class="signal-p">p ' + (s.comp_pct != null ? Number(s.comp_pct).toFixed(1) : '—') + '</span></div>'
-        + '<div class="signal-msg">' + esc(s.message) + '</div>'
-        + '<div class="signal-meta">估值日 ' + esc(s.valuation_date || '—') + (s.fresh ? '' : ' · 数据缺失/过期')
-        + ' · 持仓：' + heldText + '</div></div><div class="signal-act">' + btn + '</div></div>';
+        + '<div class="signal-msg" title="' + esc(s.message || '') + '">' + esc(signalShortText(s)) + '</div>'
+        + '<div class="signal-meta">持仓 ¥' + fmtMoney(s.group_value) + ' · 估值日 ' + esc(s.valuation_date || '—') + '</div>'
+        + '</div><div class="signal-act">' + btn + '</div></div>';
     });
     html += '</div>';
     $('#secSignals').innerHTML = html;
@@ -340,42 +307,35 @@
   // ------------------------------------------------------------------ 定投计划
   function renderPlans() {
     var v = S.view, u = v.unit, plans = v.plans || [];
-    var html = '<div class="card">' + head('定投计划', '只对「弹药·已投指数」生效；每个数据基准周只自动记一次。',
-      '<button type="button" class="btn small primary" data-action="open-plan-modal">＋ 新建计划</button>');
+    var html = '<div class="card">' + head('定投计划', '每周按估值分位自动检查一次。',
+      '<button type="button" class="btn small primary" data-action="open-plan-modal">＋ 新建</button>');
     html += '<div class="rule-line"><span class="u-badge">每份 U ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '</span>'
-      + '<span class="rule-txt">p ≤ 20 才买：5 / 10 / 15 / 20 分位分别买 5 / 3 / 2 / 1 份；首次 p ≥ 80 后 6 周卖完；周金额四舍五入到 10 元。</span></div>';
-    html += '<details class="fold"><summary>看档位对应的周金额</summary><div class="chips">' + (u.tiers || []).map(function (t) {
-      return '<span class="chip">' + esc(t.label) + ' → ' + t.k + ' 份 · ¥' + fmtMoney(t.amount, 0) + '</span>';
-    }).join('') + '</div><p class="fine">' + (u.source === 'override' ? '使用自定义覆盖 U。' : esc(u.formula) + (u.a0 > 0 ? '，A0 = ¥' + fmtMoney(u.a0) : '，尚未设置 A0')) + ' 资金来源可选外部结余，或从弹药·债券基金扣。</p></details>';
-
+      + '<span class="rule-txt">≤5 买 5 份 · ≤10 买 3 份 · ≤15 买 2 份 · ≤20 买 1 份；首次 ≥80 分 6 周卖完。</span></div>';
     if (!plans.length) {
-      html += '<div class="empty">还没有定投计划。先添加一只「弹药·已投指数」持仓并绑定指数，或到「低估推荐」选一只。'
-        + '<button type="button" class="btn small ghost" data-action="switch-tab" data-tab="recs">去低估推荐</button></div></div>';
+      html += '<div class="empty">还没有定投计划。添加指数基金时会自动创建；也可手动新建。</div></div>';
       $('#secPlans').innerHTML = html;
       return;
     }
 
-    html += '<div class="table-wrap"><table><thead><tr><th>基金 / 指数</th><th class="num">分位</th><th>档位</th><th class="num">本周定投额</th><th>来源</th><th>本周状态</th><th></th></tr></thead><tbody>';
+    html += '<div class="table-wrap"><table><thead><tr><th>基金 / 指数</th><th class="num">分位</th><th>本周</th><th>状态</th><th></th></tr></thead><tbody>';
     plans.forEach(function (p) {
       var cls = PLAN_CLASS[p.week_status] || 'gray';
       var src = '外部结余';
       if (p.source === 'ammo') {
         var ah = ((S.state && S.state.holdings) || []).find(function (h) { return h.id === p.ammo_holding_id; });
-        src = ah ? '弹药·' + esc(ah.name) : (p.ammo_holding_id ? '弹药·指定持仓' : '弹药·债券基金');
+        src = ah ? '弹药·' + esc(ah.name) : '弹药·债券基金';
       }
       var amountCell = '—';
       if (p.active && p.fresh && p.k > 0) {
-        amountCell = '<b>¥' + fmtMoney(p.amount, 0) + '</b><div class="cell-sub">由 ' + fmtMoney(p.raw_amount) + ' 元圆整</div>';
+        amountCell = '<b>' + p.k + ' 份 · ¥' + fmtMoney(p.amount, 0) + '</b>';
       } else if (p.active && p.fresh && p.k === 0) {
-        amountCell = '<span class="muted">0 元</span>';
+        amountCell = '<span class="muted">0 份</span>';
       }
       html += '<tr' + (p.active ? '' : ' class="row-dim"') + '>'
-        + '<td><div class="cell-main">' + esc(p.fund_name) + '</div><div class="cell-sub"><span class="code">' + esc(p.fund_code) + '</span> → ' + esc(p.index_name) + ' <span class="code">' + esc(p.index_code) + '</span></div></td>'
-        + '<td class="num nowrap">' + (p.p != null ? '<b>' + Number(p.p).toFixed(1) + '</b>' : '—') + (p.valuation_date ? '<div class="cell-sub">' + esc(p.valuation_date) + '</div>' : '') + '</td>'
-        + '<td class="nowrap">' + (p.active ? (p.k > 0 ? p.k + ' 份' : '0 份') : '—') + '</td>'
-        + '<td class="num nowrap">' + amountCell + '</td>'
-        + '<td>' + src + '</td>'
-        + '<td><span class="badge ' + cls + '">' + esc(p.week_label || '—') + '</span><div class="cell-sub">' + esc(p.message || '') + '</div></td>'
+        + '<td><div class="cell-main">' + esc(p.fund_name) + '</div><div class="cell-sub"><span class="code">' + esc(p.fund_code) + '</span> → ' + esc(p.index_name) + ' · ' + src + '</div></td>'
+        + '<td class="num nowrap">' + (p.p != null ? '<b>' + Number(p.p).toFixed(1) + '</b>' : '—') + '</td>'
+        + '<td class="nowrap">' + amountCell + '</td>'
+        + '<td><span class="badge ' + cls + '" title="' + esc(p.message || '') + '">' + esc(p.week_label || '—') + '</span></td>'
         + '<td class="nowrap right"><button type="button" class="btn small ghost" data-action="plan-toggle" data-id="' + esc(p.id) + '">' + (p.active ? '暂停' : '启用') + '</button> '
         + '<button type="button" class="btn small danger" data-action="plan-delete" data-id="' + esc(p.id) + '">删除</button></td></tr>';
     });
@@ -388,10 +348,15 @@
     var v = S.view, a = v.allocation, hs = a.holdings || [];
     var uniMap = {};
     (v.universe || []).forEach(function (u) { uniMap[u.code] = u; });
-    var html = '<div class="card">' + head('我的持仓', '按份额 × 最新单位净值估值；固定底仓每类最多 1 只，同一指数在「弹药·已投指数」下只留 1 只。',
-      '<button type="button" class="btn small primary" data-action="open-add-holding">＋ 添加持仓</button>');
+    var unbound = ((S.state && S.state.holdings) || []).filter(function (h) {
+      return h.kind !== 'cash' && h.bucket === 'ammo_index' && !h.index_code;
+    }).length;
+    var right = '';
+    if (unbound) right += '<button type="button" class="btn small ghost" data-action="identify-unbound">识别未绑定（' + unbound + '）</button> ';
+    right += '<button type="button" class="btn small primary" data-action="open-add-holding">＋ 添加持仓</button>';
+    var html = '<div class="card">' + head('我的持仓', '按最新单位净值估值。', right);
     if (!hs.length) {
-      html += '<div class="empty">还没有持仓。添加场外基金代码、份额或当前市值，并选好分类。</div></div>';
+      html += '<div class="empty">还没有持仓。输入基金代码后会自动识别分类和跟踪指数。</div></div>';
       $('#secHoldings').innerHTML = html;
       return;
     }
@@ -402,11 +367,11 @@
       var idxTxt = '';
       if (h.bucket === 'ammo_index') {
         idxTxt = h.index_code
-          ? (idx ? ' · 跟踪 ' + esc(idx.name) : ' · <span class="warn-txt">指数不在估值库 ' + esc(h.index_code) + '</span>')
+          ? ' · 跟踪 ' + (idx ? esc(idx.name) : esc(h.index_code))
           : ' · <span class="warn-txt">未绑定指数</span>';
       }
-      var fundLine = isCash ? '手工金额占位' : '<span class="code">' + esc(h.code) + '</span> · ' + fmtShares(h.shares) + ' 份'
-        + (h.nav != null ? ' · 净值 ' + fmtNav(h.nav) + (h.nav_date ? '（' + esc(h.nav_date) + '）' : '') : '');
+      var fundLine = isCash ? '手工金额' : '<span class="code">' + esc(h.code) + '</span> · ' + fmtShares(h.shares) + ' 份'
+        + (h.nav != null ? ' · 净值 ' + fmtNav(h.nav) : '');
       var valueHtml = h.value == null ? '<span class="badge amber">缺净值</span>' : '<b>¥' + fmtMoney(h.value) + '</b>';
       var weightHtml = h.weight == null ? '' : '<span>' + fmtPct(h.weight, 1) + '</span>';
       html += '<tr><td><div class="cell-main">' + esc(h.name) + '</div><div class="cell-sub">' + fundLine + idxTxt + '</div></td>'
@@ -419,50 +384,45 @@
     $('#secHoldings').innerHTML = html;
   }
 
-  // ------------------------------------------------------------------ 低估推荐
+  // ------------------------------------------------------------------ 指数估值（全部只读）
   function renderRecs() {
-    var v = S.view, rec = v.recommendations || {};
-    var cands = rec.candidates || [];
-    var b = rec.bands || {};
-    var html = '<div class="card">' + head('低估推荐', '从弹药新建仓的候选：A 股行业 / 宽基、近 10 年历史、估值新鲜、综合分位 ≤ 20。同一指数只列 1 只参考场外基金，是否建仓由你决定。', '');
-    html += '<div class="rec-stats"><span class="chip">样本 <b>' + (rec.universe_n || 0) + '</b> 只</span>'
-      + '<span class="chip">符合 ≤20 <b>' + (rec.n || 0) + '</b> 只</span>'
-      + '<span class="fine">≤5：' + (b.le5 || 0) + ' · ≤10：' + (b.le10 || 0) + ' · ≤15：' + (b.le15 || 0) + ' · ≤20：' + (b.le20 || 0) + '</span></div>';
-    if (!cands.length) {
-      html += '<div class="empty">当前没有满足条件的低估 A 股行业 / 宽基（10 年综合分位 ≤ 20 且估值新鲜）。</div></div>';
+    var v = S.view, uni = v.universe || [];
+    var filter = UI.valFilter || 'all';
+    var sigBy = {};
+    (v.signals || []).forEach(function (s) { sigBy[s.index_code] = s; });
+    var rows = uni.filter(function (x) {
+      if (filter === 'held') return !!x.held;
+      if (filter === 'low') return x.comp_pct != null && Number(x.comp_pct) <= 20;
+      return true;
+    }).slice();
+    rows.sort(function (a, b) {
+      var va = a.comp_pct == null ? 999 : Number(a.comp_pct);
+      var vb = b.comp_pct == null ? 999 : Number(b.comp_pct);
+      return (va - vb) || String(a.name || '').localeCompare(String(b.name || ''), 'zh');
+    });
+    var html = '<div class="card">' + head('指数估值', '未添加的指数只展示估值；买卖档位只对已添加的指数生效。', '');
+    html += '<div class="chips val-filters">';
+    [['all', '全部'], ['held', '已添加'], ['low', '分位≤20']].forEach(function (t) {
+      html += '<button type="button" class="btn small ' + (filter === t[0] ? 'primary' : 'ghost') + '" data-action="val-filter" data-filter="' + t[0] + '">' + t[1] + '</button>';
+    });
+    html += '<span class="fine">共 ' + uni.length + ' 只 · 按 10 年综合估值分位升序</span></div>';
+    if (!rows.length) {
+      html += '<div class="empty">没有符合条件的指数。</div></div>';
       $('#secRecs').innerHTML = html;
       return;
     }
-    var showAll = UI.recAll || cands.length <= REC_LIMIT;
-    var list = showAll ? cands : cands.slice(0, REC_LIMIT);
-    html += '<div class="table-wrap"><table><thead><tr><th>指数</th><th class="num">10 年分位</th><th>档位 · 参考周额</th><th>参考场外基金</th><th></th></tr></thead><tbody>';
-    list.forEach(function (c) {
-      var f = c.fund;
-      var fundHtml;
-      if (f) {
-        var fee = f.fee_total != null ? (Number(f.fee_total) * 100).toFixed(2) + '%/年' : '费率 —';
-        var scale = f.scale_yi != null ? Number(f.scale_yi).toFixed(2) + ' 亿' : '规模 —';
-        var pstat = f.suspended ? '暂停申购' : (f.purchase_status || '申购状态未标注');
-        fundHtml = '<div class="rec-fund"><div class="fname">' + esc(f.name) + ' <span class="code">' + esc(f.code) + '</span>' + (f.cls ? ' <span class="tag">' + esc(f.cls) + '</span>' : '') + '</div>'
-          + '<div class="fmeta">费率 ' + fee + ' · 规模 ' + scale + ' · ' + esc(pstat) + '</div></div>';
-      } else {
-        fundHtml = '<span class="muted">暂无场外候选</span>';
-      }
-      var amountTxt = c.amount > 0 ? '≈ ¥' + fmtMoney(c.amount, 0) + '/周' : '未设 U';
-      var tagCls = c.k >= 5 ? 'red' : (c.k >= 3 ? 'amber' : (c.k >= 2 ? 'blue' : 'gray'));
-      html += '<tr>'
-        + '<td><div class="cell-main"><span class="rank">#' + c.rank + '</span> ' + esc(c.name) + (c.held ? ' <span class="badge blue">已持有</span>' : '') + '</div>'
-        + '<div class="cell-sub"><span class="code">' + esc(c.code) + '</span> ' + esc(c.type || '') + ' · ' + esc(c.group || '') + (c.history_label ? ' · ' + esc(c.history_label) : '') + '</div></td>'
-        + '<td class="num"><b>' + Number(c.comp_pct).toFixed(1) + '</b><div class="cell-sub">' + esc(c.valuation_date || '') + '</div></td>'
-        + '<td><span class="badge ' + tagCls + '">' + c.k + ' 份</span><div class="cell-sub">' + amountTxt + '</div></td>'
-        + '<td>' + fundHtml + '</td>'
-        + '<td><button type="button" class="btn small ghost" data-action="rec-fill" data-code="' + esc(c.code) + '">填入持仓</button></td></tr>';
+    html += '<div class="table-wrap"><table><thead><tr><th>指数</th><th>类型</th><th class="num">10 年分位</th><th>状态 / 本周操作</th></tr></thead><tbody>';
+    rows.forEach(function (x) {
+      var s = sigBy[x.code];
+      var stat = x.held
+        ? '<span class="badge blue">已添加</span>' + (s ? ' <span class="cell-sub">' + esc(signalShortText(s)) + '</span>' : '')
+        : '<span class="muted">—</span>';
+      html += '<tr><td><div class="cell-main">' + esc(x.name) + '</div><div class="cell-sub"><span class="code">' + esc(x.code) + '</span></div></td>'
+        + '<td>' + esc(x.type || '') + '</td>'
+        + '<td class="num nowrap"><b>' + (x.comp_pct != null ? Number(x.comp_pct).toFixed(1) : '—') + '</b><div class="cell-sub">' + esc(x.valuation_date || '') + '</div></td>'
+        + '<td>' + stat + '</td></tr>';
     });
-    html += '</tbody></table></div>';
-    if (cands.length > REC_LIMIT) {
-      html += '<div class="btn-row"><button type="button" class="btn small ghost" data-action="toggle-recs">' + (UI.recAll ? '收起，只显示前 ' + REC_LIMIT + ' 只' : '展开全部 ' + cands.length + ' 只') + '</button></div>';
-    }
-    html += '</div>';
+    html += '</tbody></table></div></div>';
     $('#secRecs').innerHTML = html;
   }
 
@@ -543,10 +503,15 @@
 
   // ------------------------------------------------------------------ 添加 / 编辑持仓
   function lookupHtml(lk) {
-    if (!lk || !lk.code) return '输入 6 位基金代码后点「识别」获取名称与最新净值（也可直接手填名称）。';
-    if (lk.nav != null) return '已识别：' + lk.name + ' · 最新净值 ' + fmtNav(lk.nav) + '（' + (lk.nav_date || '—') + '）';
-    if (lk.name) return '已识别：' + lk.name + '（最新净值保存时会自动拉取）';
-    return '基金 ' + lk.code + '（尚未识别）';
+    if (!lk || !lk.code) return '输入 6 位基金代码后自动识别基金名称、分类和跟踪指数；识别不对可手动修改。';
+    var out = lk.name ? ('已识别：' + lk.name) : ('基金 ' + lk.code);
+    if (lk.nav != null) out += ' · 最新净值 ' + fmtNav(lk.nav) + '（' + (lk.nav_date || '—') + '）';
+    if (lk.bucket_label) {
+      out += ' · ' + lk.bucket_label;
+      if (lk.bucket === 'ammo_index') out += lk.index_code ? (' → ' + (lk.index_name || lk.index_code)) : ' · 未找到匹配指数，请手动选择';
+      if (lk.auto) out += '（自动识别，可改）';
+    }
+    return out;
   }
 
   function openHoldingModal(holdingId, prefill) {
@@ -559,7 +524,10 @@
     };
     // 新版不再支持手动添加现金；仅旧数据里的现金占位可继续编辑/删除。
     var kind = (h.kind === 'cash' && !h.code) ? 'cash' : 'fund';
-    var lookup = (kind === 'fund' && h.code) ? { code: h.code, name: h.name || '', nav: null, nav_date: null } : null;
+    var lookup = (kind === 'fund' && h.code) ? {
+      code: h.code, name: h.name || '', nav: null, nav_date: null,
+      bucket: h.bucket, bucket_label: '', index_code: h.index_code || '', index_name: '', auto: false
+    } : null;
     UI.modal = { type: 'holding', id: holdingId || null, lookup: lookup, kind: kind };
 
     var buckets = (S.view && S.view.buckets) || [];
@@ -581,17 +549,18 @@
       );
     } else {
       body.push(
-        '<div class="form-row"><label>基金代码</label><div class="inline"><input id="hf_code" type="text" inputmode="numeric" maxlength="6" placeholder="6 位数字，如 025497" value="' + esc(h.code || '') + '"><button type="button" class="btn ghost small" data-action="lookup-fund">识别</button></div><div id="hf_lookup" class="form-hint">' + esc(lookupHtml(lookup)) + '</div></div>',
-        '<div class="form-row"><label>基金名称</label><input id="hf_name" type="text" maxlength="60" placeholder="识别后自动填入" value="' + esc(h.name || '') + '"></div>',
+        '<div class="form-row"><label>基金代码</label><div class="inline"><input id="hf_code" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 位数字，如 025497" value="' + esc(h.code || '') + '"><button type="button" class="btn ghost small" data-action="lookup-fund">识别</button></div><div id="hf_lookup" class="form-hint">' + esc(lookupHtml(lookup)) + '</div></div>',
+        '<div class="form-row"><label>基金名称</label><input id="hf_name" type="text" maxlength="60" placeholder="自动填入" value="' + esc(h.name || '') + '"></div>',
         '<div class="form-row two"><div><label>持有份额</label><input id="hf_shares" type="number" step="0.0001" min="0" placeholder="按份额" value="' + (existing && h.shares != null ? esc(h.shares) : '') + '"></div>'
           + '<div><label>或按市值折算（元）</label><input id="hf_value" type="number" step="0.01" min="0" placeholder="按最新净值折算份额"></div></div>',
-        '<p class="form-hint">份额和市值填一个即可；填市值会按最新净值折算。两者都填时以市值为准。</p>',
+        '<p class="form-hint">份额和市值填一个即可；新基金可留空表示 0 份（先建计划）。</p>',
         '<div class="form-row two"><div><label>分类</label><select id="hf_bucket">' + bucketOpts + '</select></div>'
           + '<div id="hf_index_wrap"><label>跟踪指数</label><select id="hf_index">' + indexOpts + '</select></div></div>'
       );
     }
     body.push(
       '<div class="form-row"><label>备注（可选）</label><input id="hf_note" type="text" maxlength="80" value="' + esc(h.note || '') + '"></div>',
+      '<p class="form-hint">分类和跟踪指数由基金信息自动识别，不对可手动修改。保存「指数基金」时会一并创建定投计划（同一指数只保留一个计划）。</p>',
       '<div class="form-actions"><button type="button" class="btn primary" data-action="holding-save">保存</button><button type="button" class="btn ghost" data-action="modal-close">取消</button></div>'
     );
     openModal(body.join(''));
@@ -614,14 +583,30 @@
     var lkEl = box.querySelector('#hf_lookup');
     var code = (codeEl ? codeEl.value : '').trim();
     if (!/^\d{6}$/.test(code)) { toast('请输入 6 位基金代码', 'err'); return; }
-    if (lkEl) lkEl.textContent = '识别中…';
+    if (lkEl) lkEl.textContent = '自动识别中…';
     try {
       var j = await api('/api/fund?code=' + encodeURIComponent(code));
-      var lk = { code: code, name: j.name || code, nav: j.nav, nav_date: j.nav_date };
+      if (!j || !j.ok) throw new Error((j && j.error) || '识别失败');
+      var cur = box.querySelector('#hf_code');
+      if (!cur || cur.value.trim() !== code) return;  // 等待期间代码已改
+      var lk = {
+        code: code, name: j.name || code, nav: j.nav, nav_date: j.nav_date,
+        bucket: j.bucket, bucket_label: j.bucket_label, index_code: j.index_code || '',
+        index_name: j.index_name || '', auto: true
+      };
       if (UI.modal) UI.modal.lookup = lk;
       var nameEl = box.querySelector('#hf_name');
       if (nameEl && (!nameEl.value.trim() || /^\d{6}$/.test(nameEl.value.trim()))) nameEl.value = lk.name;
-      if (lkEl) lkEl.textContent = lookupHtml(lk) + (j.refresh_error ? '（刷新失败，使用缓存）' : '');
+      var bEl = box.querySelector('#hf_bucket');
+      if (bEl && j.bucket) bEl.value = j.bucket;
+      var iSel = box.querySelector('#hf_index');
+      if (iSel) {
+        var want = (j.bucket === 'ammo_index' && j.index_code) ? j.index_code : '';
+        var ok = Array.prototype.some.call(iSel.options, function (o) { return o.value === want && want !== ''; });
+        iSel.value = ok ? want : '';
+      }
+      updateHoldingModalFields();
+      if (lkEl) lkEl.textContent = lookupHtml(lk) + (j.refresh_error ? '（净值刷新失败，使用缓存）' : '');
     } catch (err) {
       var msg = err && err.message ? err.message : String(err);
       if (lkEl) lkEl.textContent = '识别失败：' + msg;
@@ -651,8 +636,9 @@
       if (!/^\d{6}$/.test(code)) { toast('基金代码需为 6 位数字', 'err'); return; }
       var lk = mode.lookup;
       if (!lk || lk.code !== code || !lk.name || lk.nav == null) {
-        var j = await api('/api/fund?code=' + encodeURIComponent(code));
-        lk = { code: code, name: j.name || (lk && lk.code === code && lk.name) || code, nav: j.nav, nav_date: j.nav_date };
+        var jq = await api('/api/fund?code=' + encodeURIComponent(code));
+        if (jq && jq.ok === false) { toast(jq.error || '基金识别失败', 'err'); return; }
+        lk = { code: code, name: jq.name || (lk && lk.code === code && lk.name) || code, nav: jq.nav, nav_date: jq.nav_date };
       }
       var nameInput = (box.querySelector('#hf_name').value || '').trim();
       var name = (nameInput && !/^\d{6}$/.test(nameInput)) ? nameInput : (lk.name || code);
@@ -666,6 +652,8 @@
       } else if (sharesRaw != null) {
         if (sharesRaw < 0) { toast('份额需为 ≥0 的数字', 'err'); return; }
         shares = sharesRaw;
+      } else if (!mode.id) {
+        shares = 0;
       } else {
         toast('请填写持有份额，或填写市值按最新净值折算', 'err');
         return;
@@ -687,11 +675,69 @@
       removed.push(p);
       return false;
     });
-    if (pos >= 0 && removed.length) {
+    if (mode.id && removed.length) {
       if (!window.confirm('该持仓的分类或跟踪指数已改动，将删除其名下 ' + removed.length + ' 个不再匹配的定投计划，是否继续？')) return;
     }
-    var j = await persist({ holdings: nextHoldings, plans: nextPlans });
-    if (j) closeModal();
+    var wantAutoPlan = holding.bucket === 'ammo_index' && holding.index_code
+      && !nextPlans.some(function (p) { return p.active && p.holding_id === holding.id && p.index_code === holding.index_code; });
+    var canAutoPlan = wantAutoPlan && !nextPlans.some(function (p) { return p.active && p.index_code === holding.index_code; });
+    var payload = { holdings: nextHoldings, plans: nextPlans };
+    if (canAutoPlan) {
+      payload.auto_plan_holding_id = holding.id;
+      payload.auto_plan_asof = (S.view && S.view.data && S.view.data.asof) || '';
+    }
+    var j = await persist(payload);
+    if (j) {
+      closeModal();
+      if (canAutoPlan) toast('已保存，并创建定投计划', 'ok');
+    }
+  }
+
+  async function identifyUnbound() {
+    var list = ((S.state && S.state.holdings) || []).filter(function (h) {
+      return h.kind !== 'cash' && h.bucket === 'ammo_index' && !h.index_code;
+    });
+    if (!list.length) { toast('没有未绑定指数的持仓', 'info'); return; }
+    var items = list.map(function (h) { return { id: h.id, code: h.code, name: h.name }; });
+    var j = await api('/api/classify', { method: 'POST', body: { items: items } });
+    var byId = {};
+    (j.items || []).forEach(function (x) { byId[x.id] = x; });
+    var ids = {};
+    list.forEach(function (h) { ids[h.id] = 1; });
+    var changedCount = 0, bound = 0, needChoose = 0;
+    var nextHoldings = ((S.state && S.state.holdings) || []).slice().map(function (h) {
+      var d = byId[h.id];
+      if (!d || (h.code || '') !== d.code) return h;
+      var newIx = d.bucket === 'ammo_index' ? (d.index_code || null) : null;
+      if (h.bucket !== d.bucket || (h.index_code || null) !== (newIx || null)) changedCount += 1;
+      if (d.bucket === 'ammo_index' && newIx) bound += 1;
+      if (d.bucket === 'ammo_index' && !newIx) needChoose += 1;
+      return Object.assign({}, h, { bucket: d.bucket, index_code: newIx });
+    });
+    var newMap = {};
+    nextHoldings.forEach(function (h) { newMap[h.id] = h; });
+    var nextPlans = ((S.state && S.state.plans) || []).filter(function (p) {
+      if (!ids[p.holding_id]) return true;
+      var nh = newMap[p.holding_id];
+      return nh && nh.bucket === 'ammo_index' && nh.index_code && p.index_code === nh.index_code;
+    });
+    var skipped = 0;
+    var asof = (S.view && S.view.data && S.view.data.asof) || '';
+    nextHoldings.forEach(function (h) {
+      if (!ids[h.id] || h.bucket !== 'ammo_index' || !h.index_code) return;
+      if (nextPlans.some(function (p) { return p.active && p.index_code === h.index_code; })) { skipped += 1; return; }
+      nextPlans.push({
+        id: newId('p'), holding_id: h.id, index_code: h.index_code, source: 'external',
+        ammo_holding_id: null, active: true, created_at: new Date().toISOString(), start_asof: asof, note: ''
+      });
+    });
+    var jj = await persist({ holdings: nextHoldings, plans: nextPlans });
+    if (jj) {
+      var msg = '已重新识别 ' + changedCount + ' 条';
+      if (bound) msg += '，绑定指数 ' + bound + ' 条并创建计划（指数已有活跃计划则跳过）';
+      if (needChoose) msg += '，' + needChoose + ' 条需手动选择指数';
+      toast(msg, changedCount ? 'ok' : 'info');
+    }
   }
 
   async function deleteHolding(id) {
@@ -939,16 +985,8 @@
     'force-nav': async function (btn) { await withBusy(btn, function () { return sync(true); }); },
     'export-backup': async function (btn) { await withBusy(btn, exportBackup); },
     'import-backup': function () { var f = $('#fileImport'); if (f) f.click(); },
-    'toggle-recs': function () { UI.recAll = !UI.recAll; renderRecs(); },
-    'rec-fill': function (btn) {
-      var code = btn.dataset.code;
-      var rec = (S.view.recommendations && S.view.recommendations.candidates) || [];
-      var c = rec.find(function (x) { return x.code === code; });
-      if (!c) return;
-      if (c.fund) openHoldingModal(null, { kind: 'fund', code: c.fund.code, name: c.fund.name, bucket: 'ammo_index', index_code: c.code });
-      else openHoldingModal(null, { bucket: 'ammo_index', index_code: c.code });
-      toast('已填入参考基金，请补填份额（或当前市值）后保存；没有持仓可把份额填 0 先跟踪', 'info');
-    },
+    'val-filter': function (btn) { UI.valFilter = btn.dataset.filter || 'all'; renderRecs(); },
+    'identify-unbound': async function (btn) { await withBusy(btn, identifyUnbound); },
     'new-plan-for-index': function (btn) {
       var code = btn.dataset.index;
       var hs = ((S.state && S.state.holdings) || []).filter(function (h) { return h.bucket === 'ammo_index' && h.index_code === code; });
@@ -983,6 +1021,10 @@
       var t = e.target;
       if (!t) return;
       if (t.closest && t.closest('#secSettings')) { UI.settingsDirty = true; }
+      if (t.id === 'hf_code' && UI.modal && UI.modal.type === 'holding' && UI.modal.kind === 'fund') {
+        var c = (t.value || '').trim();
+        if (/^\d{6}$/.test(c) && (!UI.modal.lookup || UI.modal.lookup.code !== c)) lookupForModal();
+      }
     });
 
     $('#modal').addEventListener('click', function (e) {
