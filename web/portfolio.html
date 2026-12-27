@@ -11,35 +11,40 @@
   <div class="brand">
     <div class="logo">持</div>
     <div class="brand-txt">
-      <h1>持仓与定投参考</h1>
+      <h1>我的持仓</h1>
       <p class="sub" id="hdrSub">准备连接本地模块…</p>
     </div>
   </div>
   <div class="top-actions">
-    <button id="btnSync" class="btn primary" type="button">同步数据</button>
+    <button id="btnSync" class="btn primary" type="button">同步</button>
   </div>
 </header>
 
 <nav class="tabs" id="tabs" aria-label="页面分区">
   <div class="tabs-inner">
-    <button type="button" class="tab active" data-action="switch-tab" data-tab="overview">总览</button>
+    <button type="button" class="tab active" data-action="switch-tab" data-tab="week">本周</button>
     <button type="button" class="tab" data-action="switch-tab" data-tab="holdings">持仓</button>
-    <button type="button" class="tab" data-action="switch-tab" data-tab="plans">定投</button>
-    <button type="button" class="tab" data-action="switch-tab" data-tab="recs">估值</button>
-    <button type="button" class="tab" data-action="switch-tab" data-tab="more">更多</button>
+    <button type="button" class="tab" data-action="switch-tab" data-tab="more">设置</button>
   </div>
 </nav>
 
 <div id="banner" class="banner"></div>
 
 <main class="wrap" id="main">
-  <section id="secOverview" class="pane" data-pane="overview"></section>
-  <section id="secSignals" class="pane" data-pane="overview"></section>
-  <section id="secHoldings" class="pane" data-pane="holdings"></section>
-  <section id="secPlans" class="pane" data-pane="plans"></section>
-  <section id="secRecs" class="pane" data-pane="recs"></section>
-  <section id="secTrades" class="pane" data-pane="more"></section>
-  <section id="secSettings" class="pane" data-pane="more"></section>
+  <section class="pane active" data-pane="week">
+    <div id="secOverview"></div>
+    <div id="secSignals"></div>
+    <div id="secWeekHoldings"></div>
+  </section>
+  <section class="pane" data-pane="holdings">
+    <div id="secHoldings"></div>
+  </section>
+  <section class="pane" data-pane="more">
+    <div id="secSettings"></div>
+    <div id="secPlans"></div>
+    <div id="secRecs"></div>
+    <div id="secTrades"></div>
+  </section>
 </main>
 
 <footer class="footer" id="footer"></footer>

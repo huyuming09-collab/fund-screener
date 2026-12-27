@@ -50,7 +50,7 @@ const marker = "  if (document.readyState === 'loading')";
 const at = source.lastIndexOf(marker);
 assert.ok(at > 0, '找不到前端启动标记');
 const instrumented = source.slice(0, at)
-  + '  globalThis.__pf = { S: S, UI: UI, render: render, renderRecs: renderRecs };\n})();\n';
+  + '  globalThis.__pf = { S: S, UI: UI, render: render, renderRecs: renderRecs, renderHoldings: renderHoldings, quickEditPatch: quickEditPatch };\n})();\n';
 
 const ctx = vm.createContext(global);
 vm.runInContext(instrumented, ctx, { filename: 'portfolio.js' });
@@ -66,6 +66,7 @@ function renderFixture(which) {
   pf.UI.valQuery = '';
   pf.UI.valType = 'all';
   pf.UI.valShowAll = false;
+  pf.UI.quickEditId = null;
   pf.render();
 }
 function htmlOf(id) { return elements[id].innerHTML; }
@@ -76,19 +77,42 @@ function chk(name, ok) { assert.ok(ok, name); checks++; console.log('PASS ' + na
 
 // 1) 主夹具（A0 已设）：总览、持仓、信号、计划、估值的可读性优化与无异常渲染
 renderFixture('main');
+const tabs = html.match(/<nav class="tabs"[\s\S]*?<\/nav>/);
+chk('顶部只保留 3 个页签', tabs && (tabs[0].match(/class="tab(?: active)?"/g) || []).length === 3);
+chk('主区只有 3 个顶层 pane', (html.match(/<section class="pane/g) || []).length === 3);
 const overview = htmlOf('secOverview');
 chk('总览显示「权益类（按桶）」', overview.includes('权益类（按桶）'));
 chk('总览注明按桶口径与模拟记账', overview.includes('按桶归类，未穿透基金持仓') && overview.includes('不会向基金公司下单'));
-chk('总览显示再平衡摘要徽标', overview.includes('rb-summary') && overview.includes('需补合计'));
-chk('总览空桶也显示', overview.includes('国证价值100') && overview.includes('自由现金流'));
+chk('季度再平衡改为紧凑卡片', overview.includes('rb-card') && overview.includes('本季不再提醒'));
+chk('再平衡摘要说明缺口与可用资金', overview.includes('需补') && overview.includes('可用弹药'));
+
+const weekHoldings = htmlOf('secWeekHoldings');
+chk('本周显示仓位一览', weekHoldings.includes('仓位一览') && weekHoldings.includes('bgrid'));
+chk('仓位一览空桶也显示', weekHoldings.includes('国证价值100') && weekHoldings.includes('自由现金流'));
 
 const holdings = htmlOf('secHoldings');
 chk('持仓显示净值日期', holdings.includes('净值 1.0000（2026-12-25）') || holdings.includes('净值 1.0000（2020-01-01）'));
 chk('陈旧净值有提醒', holdings.includes('净值较旧'));
+chk('持仓改为卡片式并提供快速修改', holdings.includes('hold-list') && holdings.includes('改份额') && holdings.includes('holding-quick-edit'));
+
+pf.UI.quickEditId = 'h1';
+pf.render();
+const quickHoldings = htmlOf('secHoldings');
+chk('点改份额展开输入框', quickHoldings.includes('quickHoldingInput') && quickHoldings.includes('保存') && quickHoldings.includes('取消'));
+const fundPatched = pf.quickEditPatch(pf.S.state.holdings.find(function (h) { return h.id === 'h1'; }), '150.5');
+chk('快速改份额只替换份额并保留其他字段', fundPatched.shares === 150.5 && fundPatched.name === '红利测试基金' && fundPatched.bucket === 'dividend');
+const cashPatched = pf.quickEditPatch(pf.S.state.holdings.find(function (h) { return h.kind === 'cash'; }), '5123.456');
+chk('快速改现金四舍五入到分', cashPatched.amount === 5123.46);
+let badRejected = false;
+try { pf.quickEditPatch(pf.S.state.holdings.find(function (h) { return h.id === 'h1'; }), '-1'); } catch (e) { badRejected = true; }
+chk('快速修改拒绝负数', badRejected);
+pf.UI.quickEditId = null;
+pf.render();
 
 const signals = htmlOf('secSignals');
-chk('本周操作只列动作项并折叠其余', signals.includes('fold-list') && signals.includes('查看其余') && signals.includes('只列需要动作的指数'));
-chk('本周操作提示自动记账只写模拟持仓', signals.includes('自动记账只写本页模拟持仓'));
+chk('本周动作只列动作项并折叠其余', signals.includes('week-actions') && signals.includes('do-item') && signals.includes('查看其余'));
+chk('本周动作有买入合计与说明折叠', signals.includes('act-total') && signals.includes('本周参考买入') && signals.includes('只列需要动作的指数'));
+chk('本周动作提示自动记账只写模拟持仓', signals.includes('自动记账只写本页模拟持仓'));
 
 const plans = htmlOf('secPlans');
 chk('新计划显示下周生效', plans.includes('下周生效'));
@@ -125,7 +149,7 @@ renderFixture('wait');
 const waitOverview = htmlOf('secOverview');
 chk('未设 A0 总览给出设置入口', waitOverview.includes('去设置 A0') && waitOverview.includes('notice-inline'));
 const waitSignals = htmlOf('secSignals');
-chk('未设 A0 信号显示待设基数而非买入', waitSignals.includes('待设每份基数') && !waitSignals.includes('本周参考买 0 份'));
+chk('未设 A0 信号显示待设基数而非买入', waitSignals.includes('待设每份基数') && !waitSignals.includes('本周参考买 0 份') && !/<div class="do-amt"><b>¥0<\/b>/.test(waitSignals));
 const waitPlans = htmlOf('secPlans');
 chk('未设 A0 计划显示金额未算', waitPlans.includes('待设每份基数') && waitPlans.includes('金额未算') && !waitPlans.includes('¥0.00'));
 
