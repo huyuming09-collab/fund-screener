@@ -69,6 +69,7 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
     sched = {c: 0.0 for c in codes}
     values, flows, nav = [], [], []
     ammo_ratio, eq_ratio, spent_trace = [], [], []
+    budget_trace, budget_months = [], []
     n_buy = n_sell = n_dry = 0
     n_buy_months = 0
     turned = 0.0
@@ -154,6 +155,8 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
             elif ammo_fraction is not None:
                 total = vD + vB + sum(hold.values())
                 budget_left = ammo_fraction * max(0.0, vB - floor * total)
+            budget_trace.append(float(budget_left) if budget_left is not None else float("nan"))
+            budget_months.append(str(T.date()))
         if do_trade:
             cands = []
             for c in codes:
@@ -234,7 +237,8 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
             "turnover_x": float(turned / values.mean()),
             "n_codes": len(codes),
             "buy_weeks": n_buy_months, "add_total": float(flows.sum()),
-            "_ammo": ammo_ratio, "_nav": nav}
+            "_ammo": ammo_ratio, "_nav": nav,
+            "_budgets": np.array(budget_trace), "_budget_months": budget_months}
 
 
 # ---------------------------------------------------------------- 底部锚点
