@@ -47,9 +47,18 @@ MONTHLY_ADD = 0.003               # 每月新钱 0.3%×初始总资金进弹药�
 
 
 # ---------------------------------------------------------------- 回测内核
+def wallet_band(p):
+    """p 所在深度档（越低越深）：0=[15,20), 1=[10,15), 2=[5,10), 3=<5；p≥20 返回 -1。"""
+    for k in (3, 2, 1, 0):
+        if p < 20.0 - 5.0 * k:
+            return k
+    return -1
+
+
 def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                   buy_tiers=BUY, sell_tiers=SELL, N=6, unit=BASE_UNIT,
                   monthly_add=0.0, monthly_budget=None, ammo_fraction=None,
+                  depth_wallets=None, wallet_borrow=False, ladder=None,
                   cost_buy=0.003, cost_sell=0.003, fee_annual=0.005,
                   cadence="W", rebal_d=True):
     """在 docs/46 的 run_flex_monthly 骨架上，增加月度总预算与弹药占比记录。
@@ -58,6 +67,13 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
     monthly_budget: 固定月度总预算（占 total0 的比例，如 0.02）；None = 不设固定上限。
     ammo_fraction: 自适应预算——每月第一周把当月预算设为 该比例×当时可用弹药；
                    当月花完即停，剩余额度跨周保留、跨月重置。
+    depth_wallets: 深度分档钱包，4 个比例（占初始可用弹药 A0），按各指数自己的 p 档
+                   [15,20) / [10,15) / [5,10) / <5 分账；每只只从自己所在档的钱包扣，
+                   p≥20 不允许买。钱包越大=该档可投入越多（越低越多）。
+    wallet_borrow: 某档钱包用完时，是否可借用更浅档（0..k-1）的剩余。
+    ladder: 每只指数自己的累计阶梯上限（4 个数，占 total0 的比例），对应该指数 p 所在
+            档 [15,20) / [10,15) / [5,10) / <5；每只累计买入达到所在档上限后停手，
+            越跌档位越深、上限越大。与 A 相同的到档倍数 m（1/2/3/5）决定节奏。
     """
     codes = list(cs)
     total0 = 100.0
@@ -75,6 +91,9 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
     turned = 0.0
     spent_month = 0.0
     budget_left = None
+    a0_avail = (total0 - vD) - floor * total0
+    wallet_rem = [f * a0_avail for f in depth_wallets] if depth_wallets is not None else None
+    spent_f = {c: 0.0 for c in codes}
     prev = total0
     navv = 1.0
     qdates = set(pd.date_range(grid[0], grid[-1], freq="QE")) if rebal_d else set()
@@ -180,12 +199,40 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                 use = min(amt, avail)
                 if budget_left is not None:
                     use = min(use, budget_left)
+                wk_band = None
+                if wallet_rem is not None or ladder is not None:
+                    wk_band = wallet_band(p)
+                if wallet_rem is not None:
+                    wleft = wallet_rem[wk_band]
+                    if wallet_borrow:
+                        wleft += sum(wallet_rem[:wk_band])
+                    if wleft <= 1e-9:
+                        continue
+                    use = min(use, wleft)
+                if ladder is not None:
+                    cap = ladder[wk_band] * total0 - spent_f[c]
+                    if cap <= 1e-9:
+                        continue
+                    use = min(use, cap)
                 if use <= 1e-9:
                     break
                 vB -= use
                 hold[c] += use * (1.0 - cost_buy)
                 turned += use
                 spent_month += use
+                spent_f[c] += use
+                if wallet_rem is not None:
+                    rest = use
+                    d = min(rest, wallet_rem[wk_band])
+                    wallet_rem[wk_band] -= d
+                    rest -= d
+                    if wallet_borrow:
+                        j = wk_band - 1
+                        while rest > 1e-12 and j >= 0:
+                            d = min(rest, wallet_rem[j])
+                            wallet_rem[j] -= d
+                            rest -= d
+                            j -= 1
                 if budget_left is not None:
                     budget_left -= use
                 sbase[c] = None
