@@ -59,8 +59,10 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                   buy_tiers=BUY, sell_tiers=SELL, N=6, unit=BASE_UNIT,
                   monthly_add=0.0, monthly_budget=None, ammo_fraction=None,
                   depth_wallets=None, wallet_borrow=False, ladder=None,
-                  depth_budget=None, depth_power=1.0, ammo_rate_power=None,
-                  target_eq=None, target_close_months=6.0,
+                  depth_budget=None, depth_power=1.0, depth_budget_offset=0.0,
+                  ammo_rate_power=None, target_eq=None, target_close_months=6.0,
+                  target_ammo=None, target_ammo_close_months=6.0,
+                  monthly_budget_cap=None,
                   cost_buy=0.003, cost_sell=0.003, fee_annual=0.005,
                   cadence="W", rebal_d=True):
     """在 docs/46 的 run_flex_monthly 骨架上，增加月度总预算与弹药占比记录。
@@ -87,6 +89,15 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                ÷ target_close_months。越低 → mbar 越高 → 目标越高、权益市值越低 → 缺口越大 →
                「越低越多」；不是按余额比例递减。满仓上限仍由 wD + floor 的硬约束管。
     target_close_months: 缺口分几个月补完（K），K 越小越激进。
+    depth_budget_offset: depth_budget 的门槛——预算 = depth_budget × total0 ×
+                  max(0, mbar − offset)^depth_power；offset > 0 表示「不够便宜就不投」。
+    target_ammo: 目标弹药法（与 target_eq 对偶）。四元组 (c, d, lo, hi)：月初目标弹药占比
+                  = clip(c − d×mbar, lo, hi)（弹药占比 = 可用弹药 / 总资产）；当月预算 =
+                  正差额（当前可用弹药 − 目标弹药）÷ target_ammo_close_months。
+                  越低 → mbar 越高 → 目标弹药越低 → 越买越多；越高 → 目标弹药高 → 少买。
+                  c 取初始可用弹药占比（默认初始可用 70% 总资产）时，高位可以完全不买。
+    target_ammo_close_months: 弹药差额分几个月花完（K），K 越小越激进。
+    monthly_budget_cap: 任何预算规则的单月上限（占 total0 的比例）；None = 不封顶。
     """
     codes = list(cs)
     total0 = 100.0
@@ -196,7 +207,8 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                     p = cs[c].iloc[i]
                     ms.append(v7.buy_mult(p, buy_tiers) if np.isfinite(p) else 0.0)
                 mbar = float(np.mean(ms)) if ms else 0.0
-                budget_left = depth_budget * total0 * (mbar ** depth_power) if mbar > 0 else 0.0
+                depth_x = max(0.0, mbar - depth_budget_offset)
+                budget_left = depth_budget * total0 * (depth_x ** depth_power) if depth_x > 0 else 0.0
             elif target_eq is not None:
                 total = vD + vB + sum(hold.values())
                 ms = []
@@ -208,6 +220,19 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                 tgt = min(max(a_t + b_t * mbar, lo_t), hi_t)
                 gap = max(0.0, tgt * total - sum(hold.values()))
                 budget_left = gap / target_close_months
+            elif target_ammo is not None:
+                total = vD + vB + sum(hold.values())
+                ms = []
+                for c in codes:
+                    p = cs[c].iloc[i]
+                    ms.append(v7.buy_mult(p, buy_tiers) if np.isfinite(p) else 0.0)
+                mbar = float(np.mean(ms)) if ms else 0.0
+                c_a, d_a, lo_a, hi_a = target_ammo
+                tgt_ratio = min(max(c_a - d_a * mbar, lo_a), hi_a)
+                avail_ratio = max(0.0, vB - floor * total) / total if total > 0 else 0.0
+                budget_left = max(0.0, avail_ratio - tgt_ratio) * total / target_ammo_close_months
+            if monthly_budget_cap is not None and budget_left is not None:
+                budget_left = min(budget_left, monthly_budget_cap * total0)
             budget_trace.append(float(budget_left) if budget_left is not None else float("nan"))
             budget_months.append(str(T.date()))
         if do_trade:
