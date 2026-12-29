@@ -153,8 +153,17 @@ def _fixture():
     custom_quotes = copy.deepcopy(quotes)
     custom_quotes["025505"] = _quote("025505", ASOF, 1.0)
     custom = {"state": custom_state, "view": pa.build_view(custom_state, market, custom_quotes, today=ASOF)}
+    # 未设置自定义定投的夹具：新增一只自定义计划，还没有填周期与金额。
+    unsetup_state = copy.deepcopy(custom_state)
+    unsetup_state["holdings"].append(_fund("h12", "025506", "待设置定投测试", "ammo_index", "IDX21", 10.0))
+    unsetup_state["plans"].append(_plan("p12", "h12", "IDX21", start_asof=ASOF,
+                                        exec_mode="custom", custom_freq="weekly", custom_amount=0.0))
+    unsetup_quotes = copy.deepcopy(custom_quotes)
+    unsetup_quotes["025506"] = _quote("025506", ASOF, 1.0)
+    unsetup = {"state": unsetup_state,
+               "view": pa.build_view(unsetup_state, market, unsetup_quotes, today=ASOF)}
     return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait,
-            "sq40locked": sq40locked, "custom": custom}
+            "sq40locked": sq40locked, "custom": custom, "unsetup": unsetup}
 
 
 def test_portfolio_frontend_smoke(tmp_path):

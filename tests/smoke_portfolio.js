@@ -50,7 +50,7 @@ const marker = "  if (document.readyState === 'loading')";
 const at = source.lastIndexOf(marker);
 assert.ok(at > 0, '找不到前端启动标记');
 const instrumented = source.slice(0, at)
-  + '  globalThis.__pf = { S: S, UI: UI, render: render, renderRecs: renderRecs, renderHoldings: renderHoldings, quickEditPatch: quickEditPatch };\n})();\n';
+  + '  globalThis.__pf = { S: S, UI: UI, render: render, renderRecs: renderRecs, renderHoldings: renderHoldings, quickEditPatch: quickEditPatch, openBatchPlanSetup: openBatchPlanSetup, saveBatchPlanFromModal: saveBatchPlanFromModal };\n})();\n';
 
 const ctx = vm.createContext(global);
 vm.runInContext(instrumented, ctx, { filename: 'portfolio.js' });
@@ -194,7 +194,8 @@ chk('SQ40 计划规则行显示 N/每只基数与十元取整口径',
 chk('SQ40 设置卡片只读展示新规则，不再有模式切换与固定 A0 输入',
   !sqSettings.includes('id="setDcaMode"') && !sqSettings.includes('id="setSq40A0"')
   && sqSettings.includes('按参与只数 N 定每只基数') && sqSettings.includes('id="setPreviewSq40"')
-  && sqSettings.includes('当季首个处理周锁定') && !sqSettings.includes('每次同步开始时的总资产'));
+  && sqSettings.includes('当季首个处理周锁定') && !sqSettings.includes('每次同步开始时的总资产')
+  && sqSettings.includes('<details class="help"><summary>SQ40 口径与计算（只决定参考金额）</summary>'));
 chk('SQ40 未锁定时按当前总资产预览 A0=5450、N=5 计算月基数/周 U/十元档位',
   sqSettings.includes('A0 = ¥5,450（2026Q4 未锁定，按当前总资产预览，首个处理周锁定）') && sqSettings.includes('N=5（参与 5 只')
   && sqSettings.includes('每只每月 1 份基数 ¥9.75') && sqSettings.includes('周每份 U ¥2.25')
@@ -205,6 +206,8 @@ chk('SQ40 总览/仓位/持仓沿用三顶桶结构与偏离展示',
   sqOverview.includes('低配 ¥1,425') && !sqOverview.includes('较参考') && !sqOverview.includes('距底线还差')
   && sqWeek.includes('债券中的灵活仓 · 不设目标') && sqWeek.includes('id="group-index"')
   && (sqHoldings.match(/hold-group-head/g) || []).length === 3);
+chk('SQ40 信号卡明确为只作估值参考，不再叫本周动作',
+  htmlOf('secSignals').includes('SQ40 参考信号') && !htmlOf('secSignals').includes('本周动作'));
 
 // 4) SQ40 当前总资产为 0：必须等待而非显示 0 元可买
 renderFixture('sq40wait');
@@ -240,4 +243,49 @@ chk('计划弹窗包含周期与金额字段',
   source.includes('id="pl_freq"') && source.includes('id="pl_amount"')
   && source.includes('每期定投金额（元）') && source.includes("exec_mode: 'custom'"));
 
-console.log('SMOKE PASS: ' + checks + ' checks');
+// 7) 未设置自定义定投：本周页先提示，计划表可直接统一设置或逐只设置
+renderFixture('unsetup');
+const unWeek = htmlOf('secWeekPlans');
+const unPlans = htmlOf('secPlans');
+chk('本周页先列实际定投并给出待设置入口',
+  unWeek.includes('1 只计划还没设置周期和金额') && unWeek.includes('待设置')
+  && unWeek.includes('data-action="open-batch-plan-setup"') && unWeek.includes('去设置'));
+chk('计划表把未配置计划标为待设置并提供统一设置按钮',
+  unPlans.includes('统一设置（1 只）') && unPlans.includes('>待设置</span>')
+  && unPlans.includes('>设置</button>') && unPlans.includes('>修改</button>'));
+chk('长规则折叠到规则与档位说明，不占首屏',
+  unPlans.includes('<details class="help"><summary>规则与参考档位</summary>')
+  && unPlans.includes('实际扣款只看每只计划的周期与金额'));
+chk('本周页把 SQ40 参考信号放在实际定投之后',
+  html.indexOf('id="secWeekPlans"') > 0 && html.indexOf('id="secWeekPlans"') < html.indexOf('id="secSignals"')
+  && htmlOf('secSignals').includes('不决定实际定投')
+  && source.includes('function openBatchPlanSetup') && source.includes('function saveBatchPlanFromModal'));
+
+(async function () {
+  pf.openBatchPlanSetup();
+  const modalHtml = htmlOf('modalBody');
+  chk('统一设置弹窗列出待设置计划、周期和金额输入',
+    modalHtml.includes('025506') && modalHtml.includes('id="bpl_freq"') && modalHtml.includes('id="bpl_amount"')
+    && pf.UI.modal && pf.UI.modal.type === 'batch-plan');
+  elements.bpl_freq = makeEl('bpl_freq');
+  elements.bpl_amount = makeEl('bpl_amount');
+  elements.bpl_freq.value = 'monthly';
+  elements.bpl_amount.value = '300';
+  const oldAll = global.document.querySelectorAll;
+  let saved = null;
+  global.document.querySelectorAll = sel => (sel && sel.indexOf('batch-pick') >= 0 ? [{ value: 'p12' }] : []);
+  global.fetch = async function (url, init) {
+    saved = JSON.parse(init.body);
+    return { ok: true, status: 200, json: async () => ({ ok: true, state: pf.S.state, view: pf.S.view }) };
+  };
+  await pf.saveBatchPlanFromModal();
+  global.document.querySelectorAll = oldAll;
+  const patched = saved && saved.plans.find(function (p) { return p.id === 'p12'; });
+  chk('统一设置只改未配置计划，周期金额与新起始周正确',
+    !!patched && patched.exec_mode === 'custom' && patched.custom_freq === 'monthly'
+    && patched.custom_amount === 300 && patched.start_asof === pf.S.view.data.asof
+    && !!saved.plans.find(function (p) { return p.id === 'p11' && p.custom_amount === 500; })
+    && !saved.plans.find(function (p) { return p.id === 'p1' && p.exec_mode === 'custom'; }));
+  chk('统一设置保存成功后关闭弹窗', pf.UI.modal === null && !htmlOf('modalBody'));
+  console.log('SMOKE PASS: ' + checks + ' checks');
+})().catch(function (err) { console.error(err); process.exit(1); });
