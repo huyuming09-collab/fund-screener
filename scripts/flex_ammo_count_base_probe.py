@@ -126,8 +126,10 @@ def main():
 
     def run(pool, N, base_frac):
         unit = base_frac * 12.0 / 52.0
+        # 内核的 N 参数是「高估定卖分几周卖完」，不是计划指数只数；固定 6 周。
+        # 计划只数只由 pool 的长度决定（影响参与定投的代码数与每只基数）。
         return bt.run_ammo_cash({c: cs[c] for c in pool}, {c: cl[c] for c in pool}, grid,
-                                d_ret, bond, N=N, unit=unit, monthly_add=0.0, floor=0.10)
+                                d_ret, bond, N=bt.N_SELL, unit=unit, monthly_add=0.0, floor=0.10)
 
     def eval_case(name, N, pools):
         rows, stat_list = [], []
