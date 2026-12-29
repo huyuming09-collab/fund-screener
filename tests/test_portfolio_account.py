@@ -224,6 +224,14 @@ def test_allocation_and_rebalance_plan():
     assert rows["ammo_cash"]["label"] == "灵活仓" and rows["ammo_cash"]["bucket_label"] == "弹药·债券基金"
     assert rows["ammo_active"]["label"] == "主动" and rows["ammo_active"]["bucket_label"] == "弹药·主动权益"
     assert rows["ammo_index"]["label"] == "被动" and rows["ammo_index"]["bucket_label"] == "弹药·已投指数"
+    # 每笔持仓也带短名，供持仓卡片与添加表单显示；完整名只留作识别/规则文案
+    hv = {h["id"]: h for h in alloc["holdings"]}
+    assert hv["hb"]["child_label"] == "底仓" and hv["hb"]["bucket_label"] == "债券底仓"
+    assert hv["hc"]["child_label"] == "灵活仓" and hv["hc"]["bucket_label"] == "弹药·债券基金"
+    assert hv["hi"]["child_label"] == "被动" and hv["hi"]["bucket_label"] == "弹药·已投指数"
+    assert hv["ha"]["child_label"] == "主动" and hv["ha"]["bucket_label"] == "弹药·主动权益"
+    assert hv["hd"]["child_label"] == "红利低波100"
+    assert rows["bond"]["child_label"] == "底仓" and rows["ammo_cash"]["child_label"] == "灵活仓"
     # 顶部分类三桶：红利（三子桶合并，目标30%）、债券（底仓+灵活仓，不设顶层目标）、
     # 指数（主动+被动，不设顶层目标）；弹药合计仍参考60%
     groups = {g["group"]: g for g in alloc["groups"]}
@@ -338,8 +346,10 @@ def test_classify_fund_by_name_and_type():
     # 候选基金清单直接绑定指数
     d = pa.classify_fund("025497", "某某中证A500指数A", "指数型-股票", market)
     assert d["bucket"] == "ammo_index" and d["index_code"] == "IDX_B" and d["matched_by"] == "candidate"
+    assert d["child_label"] == "被动" and d["bucket_label"] == "弹药·已投指数"
     # 类型兜底
-    assert pa.classify_fund("110017", "某某债券A", "债券型-长债", market)["bucket"] == "bond"
+    d = pa.classify_fund("110017", "某某债券A", "债券型-长债", market)
+    assert d["bucket"] == "bond" and d["child_label"] == "底仓"
     assert pa.classify_fund("110015", "某某新兴成长混合A", "混合型-偏股", market)["bucket"] == "ammo_active"
     assert pa.classify_fund("000009", "某某货币A", "货币型-普通货币", market)["bucket"] == "ammo_cash"
     # 没有匹配指数时让用户手选，不猜

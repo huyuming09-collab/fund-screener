@@ -112,8 +112,12 @@ chk('仓位一览空桶也显示', weekHoldings.includes('国证价值100') && w
 const holdings = htmlOf('secHoldings');
 chk('持仓页按三顶桶分组（3 个组头 + 组目标说明）',
   (holdings.match(/hold-group-head/g) || []).length === 3 && holdings.includes('hold-group-goal')
-  && holdings.includes('底仓 + 灵活仓 · 不设目标') && holdings.includes('主动 + 被动 · 不设目标')
-  && holdings.includes('弹药·已投指数') && holdings.includes('弹药·债券基金'));
+  && holdings.includes('底仓 + 灵活仓 · 不设目标') && holdings.includes('主动 + 被动 · 不设目标'));
+chk('持仓卡片标签用新版子仓短名，不再显示旧桶名',
+  holdings.includes('<span class="tag">底仓</span>') && holdings.includes('<span class="tag">灵活仓</span>')
+  && holdings.includes('<span class="tag">被动</span>') && holdings.includes('<span class="tag">红利低波100</span>')
+  && !holdings.includes('弹药·已投指数') && !holdings.includes('弹药·债券基金')
+  && !holdings.includes('债券底仓') && !holdings.includes('弹药·主动权益'));
 chk('持仓显示净值日期', holdings.includes('净值 1.0000（2026-12-25）') || holdings.includes('净值 1.0000（2020-01-01）'));
 chk('陈旧净值有提醒', holdings.includes('净值较旧'));
 chk('持仓改为卡片式并提供快速修改', holdings.includes('hold-list') && holdings.includes('改份额') && holdings.includes('holding-quick-edit'));

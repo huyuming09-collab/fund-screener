@@ -29,6 +29,13 @@
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
+  function bucketChildLabel(bucket) {
+    var arr = (S.view && S.view.buckets) || [];
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i].bucket === bucket) return arr[i].child_label || arr[i].label || '';
+    }
+    return '';
+  }
   function fmtMoney(v, digits) {
     if (v == null || !isFinite(Number(v))) return '—';
     var d = digits == null ? 2 : digits;
@@ -556,7 +563,7 @@
       var editing = UI.quickEditId === h.id;
       var out = '<div class="hold-item' + (editing ? ' editing' : '') + '">'
         + '<div class="hold-row"><div class="hold-main"><div class="hold-name"><span class="cell-main">' + esc(h.name) + '</span>'
-        + '<span class="tag">' + esc(h.bucket_label) + '</span></div>'
+        + '<span class="tag">' + esc(h.child_label || bucketChildLabel(h.bucket) || h.bucket_label) + '</span></div>'
         + '<div class="cell-sub">' + fundLine + idxTxt + '</div></div>'
         + '<div class="hold-val">' + valueHtml + '<div class="cell-sub">' + weightHtml + '</div></div>'
         + '<div class="hold-ops"><button type="button" class="btn small ghost" data-action="holding-quick-edit" data-id="' + esc(h.id) + '">'
@@ -757,8 +764,8 @@
     if (!lk || !lk.code) return '输入 6 位基金代码后自动识别基金名称、分类和跟踪指数；识别不对可手动修改。';
     var out = lk.name ? ('已识别：' + lk.name) : ('基金 ' + lk.code);
     if (lk.nav != null) out += ' · 最新净值 ' + fmtNav(lk.nav) + '（' + (lk.nav_date || '—') + '）';
-    if (lk.bucket_label) {
-      out += ' · ' + lk.bucket_label;
+    if (lk.bucket_label || lk.child_label) {
+      out += ' · ' + (lk.child_label || bucketChildLabel(lk.bucket) || lk.bucket_label);
       if (lk.bucket === 'ammo_index') out += lk.index_code ? (' → ' + (lk.index_name || lk.index_code)) : ' · 未找到匹配指数，请手动选择';
       if (lk.auto) out += '（自动识别，可改）';
     }
@@ -852,7 +859,8 @@
       if (!cur || cur.value.trim() !== code) return;  // 等待期间代码已改
       var lk = {
         code: code, name: j.name || code, nav: j.nav, nav_date: j.nav_date,
-        bucket: j.bucket, bucket_label: j.bucket_label, index_code: j.index_code || '',
+        bucket: j.bucket, bucket_label: j.bucket_label,
+        child_label: j.child_label || bucketChildLabel(j.bucket), index_code: j.index_code || '',
         index_name: j.index_name || '', auto: true
       };
       if (UI.modal) UI.modal.lookup = lk;

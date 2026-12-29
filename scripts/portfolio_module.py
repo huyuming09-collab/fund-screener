@@ -268,6 +268,7 @@ def lookup_fund(code: str, force: bool = False, ttl_hours: float = 3.0) -> dict:
         "nav": nav, "nav_date": nd, "fetched_at": cache.get("fetched_at"),
         "refresh_error": err,
         "fund_type": det["fund_type"], "bucket": det["bucket"], "bucket_label": det["bucket_label"],
+        "child_label": det.get("child_label") or det["bucket_label"],
         "index_code": det["index_code"], "index_name": det["index_name"], "reason": det["reason"],
     }
 
