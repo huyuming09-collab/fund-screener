@@ -14,7 +14,8 @@
   var PLAN_CLASS = {
     paused: 'gray', no_data: 'gray', none: 'gray', no_ammo: 'red', rounded_zero: 'gray',
     wait_unit: 'amber', pending_start: 'blue',
-    pending_nav: 'blue', pending: 'blue', bought: 'green', undone: 'gray', other: 'gray'
+    pending_nav: 'blue', pending: 'blue', bought: 'green', undone: 'gray', other: 'gray',
+    needs_setup: 'amber', not_due: 'gray', done_period: 'gray'
   };
 
   var $ = function (sel, root) { return (root || document).querySelector(sel); };
@@ -486,9 +487,11 @@
       html += '<div class="rule-line"><span class="u-badge">每份 U ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '</span>'
         + '<span class="rule-txt">≤5 买 5 份 · ≤10 买 3 份 · ≤15 买 2 份 · ≤20 买 1 份；首次 ≥80 分 6 周卖完。</span></div>';
     }
+    html += '<div class="rule-line"><span class="u-badge">自定义定投</span>'
+      + '<span class="rule-txt">实际买入按每只计划自己设置的周期和每期金额自动记账（用信号日之后第一条净值）；上方档位、基数与表内「参考」金额只展示，不再作为自动买入依据。旧计划请点「修改」设置周期与金额。</span></div>';
     if (!plans.length) {
       html += '<div class="empty">还没有定投计划。添加指数基金时会自动创建；也可手动新建。</div>'
-        + '<details class="help"><summary>说明</summary><p>每周按估值分位自动检查；新计划从下一数据周生效，不追溯创建当周。自动记账只写本页模拟持仓。</p></details></div>';
+        + '<details class="help"><summary>说明</summary><p>自定义计划按周期（每周/每两周/每月）和固定金额自动检查；新计划/修改后从下一数据周生效，不追溯创建当周。自动记账只写本页模拟持仓。</p></details></div>';
       $('#secPlans').innerHTML = html;
       return;
     }
@@ -501,28 +504,47 @@
         var ah = ((S.state && S.state.holdings) || []).find(function (h) { return h.id === p.ammo_holding_id; });
         src = ah ? '弹药·' + esc(ah.name) : '弹药·债券基金';
       }
+      var isCustom = p.exec_mode !== 'legacy';
       var amountCell = '—';
-      if (p.week_status === 'pending_start') {
-        amountCell = '<span class="muted">—</span>';
-      } else if (p.active && p.fresh && p.k > 0) {
-        if (Number(p.amount || 0) > 0) {
-          amountCell = '<b>' + p.k + ' 份 · ¥' + fmtMoney(p.amount, 0) + '</b>';
-        } else {
-          amountCell = '<b>' + p.k + ' 份</b><div class="cell-sub">' + (p.week_status === 'rounded_zero' ? '圆整为 0' : '金额未算') + '</div>';
+      if (!isCustom) {
+        if (p.week_status === 'pending_start') {
+          amountCell = '<span class="muted">—</span>';
+        } else if (p.active && p.fresh && p.k > 0) {
+          if (Number(p.amount || 0) > 0) {
+            amountCell = '<b>' + p.k + ' 份 · ¥' + fmtMoney(p.amount, 0) + '</b>';
+          } else {
+            amountCell = '<b>' + p.k + ' 份</b><div class="cell-sub">' + (p.week_status === 'rounded_zero' ? '圆整为 0' : '金额未算') + '</div>';
+          }
+        } else if (p.active && p.fresh && p.k === 0) {
+          amountCell = '<span class="muted">0 份</span>';
         }
-      } else if (p.active && p.fresh && p.k === 0) {
-        amountCell = '<span class="muted">0 份</span>';
+      } else {
+        var refTxt = '—';
+        if (p.fresh) refTxt = p.k > 0 ? (p.k + ' 份 · ¥' + fmtMoney(p.amount, 0)) : '0 份';
+        var actual = (p.processed && p.processed.amount != null) ? Number(p.processed.amount) : Number(p.custom_amount || 0);
+        var showActual = p.active && p.custom_configured
+          && (p.due || ['bought', 'undone', 'no_ammo', 'pending', 'pending_nav', 'other'].indexOf(p.week_status) >= 0);
+        if (showActual && actual > 0) {
+          amountCell = '<b>¥' + fmtMoney(actual, 2) + '</b><div class="cell-sub">' + esc(p.custom_freq_label || '自定义')
+            + (p.processed && p.processed.partial ? ' · 按可用弹药部分买入' : '') + '</div>';
+        } else if (p.active && p.custom_configured) {
+          amountCell = '<span class="muted">—</span><div class="cell-sub">' + esc(p.custom_freq_label || '自定义') + '</div>';
+        } else {
+          amountCell = '<span class="muted">—</span><div class="cell-sub">自定义计划未设置</div>';
+        }
+        amountCell += '<div class="cell-sub">参考：' + refTxt + '</div>';
       }
       html += '<tr' + (p.active ? '' : ' class="row-dim"') + '>'
         + '<td><div class="cell-main">' + esc(p.fund_name) + '</div><div class="cell-sub"><span class="code">' + esc(p.fund_code) + '</span> → ' + esc(p.index_name) + ' · ' + src + '</div></td>'
         + '<td class="num nowrap">' + (p.p != null ? '<b>' + Number(p.p).toFixed(1) + '</b>' : '—') + '</td>'
         + '<td class="nowrap">' + amountCell + '</td>'
         + '<td><span class="badge ' + cls + '" title="' + esc(p.message || '') + '">' + esc(p.week_label || '—') + '</span></td>'
-        + '<td class="nowrap right"><button type="button" class="btn small ghost" data-action="plan-toggle" data-id="' + esc(p.id) + '">' + (p.active ? '暂停' : '启用') + '</button> '
+        + '<td class="nowrap right"><button type="button" class="btn small ghost" data-action="plan-edit" data-id="' + esc(p.id) + '">修改</button> '
+        + '<button type="button" class="btn small ghost" data-action="plan-toggle" data-id="' + esc(p.id) + '">' + (p.active ? '暂停' : '启用') + '</button> '
         + '<button type="button" class="btn small danger" data-action="plan-delete" data-id="' + esc(p.id) + '">删除</button></td></tr>';
     });
     html += '</tbody></table></div>'
-      + '<details class="help"><summary>说明</summary><p>每周按估值分位自动检查；新计划从下一数据周生效，不追溯创建当周。自动记账只写本页模拟持仓。</p></details></div>';
+      + '<details class="help"><summary>说明</summary><p>自定义计划按你设置的周期和每期金额自动检查；新计划/修改后从下一数据周生效，不追溯创建当周。估值分位、档位、基数和参考金额只展示与提醒，不决定实际买入金额。自动记账只写本页模拟持仓。</p></details></div>';
     $('#secPlans').innerHTML = html;
   }
 
@@ -693,7 +715,8 @@
     }
     html += '<div class="table-wrap"><table><thead><tr><th>时间</th><th>交易</th><th class="num">金额</th><th></th></tr></thead><tbody>';
     trades.forEach(function (t) {
-      var tag = t.kind === 'sell_confirm' ? '<span class="badge red">高估卖出</span>' : '<span class="badge green">自动定投</span>';
+      var tag = t.kind === 'sell_confirm' ? '<span class="badge red">高估卖出</span>'
+        : (t.kind === 'dca_custom' ? '<span class="badge green">自定义定投</span>' : '<span class="badge green">自动定投</span>');
       html += '<tr' + (t.reverted ? ' class="row-dim"' : '') + '>'
         + '<td class="nowrap">' + esc(fmtTime(t.at)) + '</td>'
         + '<td><div>' + tag + ' ' + esc(t.description || '') + (t.reverted ? ' <span class="tag">已撤销</span>' : '') + '</div>'
@@ -958,7 +981,7 @@
     var j = await persist(payload);
     if (j) {
       closeModal();
-      if (canAutoPlan) toast('已保存，并创建定投计划', 'ok');
+      if (canAutoPlan) toast('已保存，并创建定投计划；请到计划里点「修改」设置周期和每期金额', 'ok');
     }
   }
 
@@ -1079,23 +1102,28 @@
 
   function openPlanModal(holdingId, opts) {
     opts = opts || {};
+    var editing = null;
+    if (opts.editPlanId) {
+      editing = ((S.state && S.state.plans) || []).find(function (p) { return p.id === opts.editPlanId; });
+      if (!editing) { toast('找不到这个定投计划', 'err'); return; }
+    }
     var hs = ((S.state && S.state.holdings) || []).filter(function (h) { return h.bucket === 'ammo_index'; });
     if (!hs.length) {
       toast('还没有「弹药·已投指数」持仓：先添加一只场外基金并绑定跟踪指数', 'err');
       openHoldingModal(null, { bucket: 'ammo_index', index_code: opts.index_code || '' });
       return;
     }
-    var selId = holdingId || (opts.index_code ? ((hs.find(function (h) { return h.index_code === opts.index_code; }) || {}).id) : '') || hs[0].id;
+    var selId = editing ? editing.holding_id : (holdingId || (opts.index_code ? ((hs.find(function (h) { return h.index_code === opts.index_code; }) || {}).id) : '') || hs[0].id);
     if (!hs.some(function (h) { return h.id === selId; })) selId = hs[0].id;
     var selH = hs.find(function (h) { return h.id === selId; });
     var uni = (S.view && S.view.universe) || [];
-    UI.modal = { type: 'plan' };
+    UI.modal = { type: 'plan', editPlanId: editing ? editing.id : null };
 
     var holdingOpts = hs.map(function (h) {
       var idx = uni.find(function (u) { return u.code === h.index_code; });
       return '<option value="' + esc(h.id) + '"' + (h.id === selId ? ' selected' : '') + '>' + esc((h.name || h.code) + (h.code ? '（' + h.code + '）' : '')) + ' · ' + esc(idx ? idx.name : (h.index_code || '未绑定指数')) + '</option>';
     }).join('');
-    var preIndex = selH.index_code || opts.index_code || '';
+    var preIndex = editing ? (editing.index_code || selH.index_code || '') : (selH.index_code || opts.index_code || '');
     var indexOpts = '<option value="">请选择跟踪指数</option>' + uni.map(function (x) {
       return '<option value="' + esc(x.code) + '"' + (x.code === preIndex ? ' selected' : '') + '>' + esc(x.name) + '（' + esc(x.code) + '）· ' + esc(x.type || '') + ' · 分位 ' + (x.comp_pct != null ? Number(x.comp_pct).toFixed(1) : '—') + '</option>';
     }).join('');
@@ -1104,14 +1132,28 @@
       return '<option value="' + esc(h.id) + '">' + esc(h.name || h.code || h.id) + '（' + (h.kind === 'cash' ? '¥' + fmtMoney(h.amount) : esc(h.code)) + '）</option>';
     }).join('');
 
+    var preFreq = editing && ['weekly', 'biweekly', 'monthly'].indexOf(editing.custom_freq) >= 0 ? editing.custom_freq : 'weekly';
+    var preAmount = editing && Number(editing.custom_amount) > 0 ? editing.custom_amount : '';
+    var preSource = editing && editing.source === 'ammo' ? 'ammo' : 'external';
+    var preAmmo = editing && editing.ammo_holding_id ? editing.ammo_holding_id : '';
+    if (preAmmo) {
+      ammoOpts = '<option value="">自动按各弹药·债券基金金额比例扣款</option>' + ammoHolds.map(function (h) {
+        return '<option value="' + esc(h.id) + '"' + (h.id === preAmmo ? ' selected' : '') + '>' + esc(h.name || h.code || h.id) + '（' + (h.kind === 'cash' ? '¥' + fmtMoney(h.amount) : esc(h.code)) + '）</option>';
+      }).join('');
+    }
+    var freqOpts = [['weekly', '每周'], ['biweekly', '每两周'], ['monthly', '每月']].map(function (x) {
+      return '<option value="' + x[0] + '"' + (x[0] === preFreq ? ' selected' : '') + '>' + x[1] + '</option>';
+    }).join('');
     openModal([
-      '<h3>新建定投计划</h3>',
+      '<h3>' + (editing ? '修改定投计划' : '新建定投计划') + '</h3>',
       '<div class="form-row"><label>持仓基金（弹药·已投指数）</label><select id="pl_holding">' + holdingOpts + '</select></div>',
       '<div class="form-row"><label>跟踪指数（估值分位来源）</label><select id="pl_index"' + (preIndex && selH.index_code ? ' disabled' : '') + '>' + indexOpts + '</select><div class="form-hint" id="pl_index_hint"></div></div>',
-      '<div class="form-row"><label>定投资金来源</label><select id="pl_source"><option value="external">外部结余（每月新增投入）</option><option value="ammo">弹药·债券基金（从里面扣）</option></select></div>',
+      '<div class="form-row"><label>定投周期</label><select id="pl_freq">' + freqOpts + '</select></div>',
+      '<div class="form-row"><label>每期定投金额（元）</label><input id="pl_amount" type="number" min="1" step="100" placeholder="例如 500" value="' + esc(preAmount) + '"><div class="form-hint">实际自动记账按这个周期和金额（≥1 元，保留到分）；SQ40 档位、基数与参考金额只展示，不参与实际扣款。</div></div>',
+      '<div class="form-row"><label>定投资金来源</label><select id="pl_source"><option value="external"' + (preSource === 'external' ? ' selected' : '') + '>外部结余（每月新增投入）</option><option value="ammo"' + (preSource === 'ammo' ? ' selected' : '') + '>弹药·债券基金（从里面扣）</option></select></div>',
       '<div class="form-row hidden" id="pl_ammo_wrap"><label>优先扣款来源（可选）</label><select id="pl_ammo">' + ammoOpts + '</select></div>',
-      '<p class="form-hint">保存后从下一数据周开始生效，不追溯创建当周（当前数据基准 ' + esc(S.view.data.asof || '—') + '）的信号。之后每周按估值分位自动检查：若 p ≤ 20 且信号日之后的净值已公布，会自动把买入记入本页模拟持仓与交易记录（不会向基金公司下单，可在交易记录撤销）。同一指数只允许一个进行中的计划。</p>',
-      '<div class="form-actions"><button type="button" class="btn primary" data-action="plan-save">保存并应用</button><button type="button" class="btn ghost" data-action="modal-close">取消</button></div>'
+      '<p class="form-hint">保存后从下一数据周开始生效，不追溯创建当周（当前数据基准 ' + esc(S.view.data.asof || '—') + '）。自定义周期可选每周/每两周/每月；每周按每个数据周、每两周按相对起始日每隔一周、每月在当月首个被处理的数据周自动检查（不补当月更早周）。信号日之后第一条净值公布后，会把固定金额买入记入本页模拟持仓与交易记录（不会向基金公司下单，可在交易记录撤销）。同一指数只允许一个进行中的计划。</p>',
+      '<div class="form-actions"><button type="button" class="btn primary" data-action="plan-save">' + (editing ? '保存修改' : '保存并应用') + '</button><button type="button" class="btn ghost" data-action="modal-close">取消</button></div>'
     ].join(''));
 
     $('#pl_source').addEventListener('change', updatePlanModalFields);
@@ -1129,6 +1171,7 @@
   }
 
   async function savePlanFromModal() {
+    var editingId = UI.modal && UI.modal.type === 'plan' ? UI.modal.editPlanId : null;
     var hid = $('#pl_holding') ? $('#pl_holding').value : '';
     var h = ((S.state && S.state.holdings) || []).find(function (x) { return x.id === hid; });
     if (!h) { toast('请选择持仓', 'err'); return; }
@@ -1139,28 +1182,45 @@
     if (h.index_code && h.index_code !== indexCode) { toast('与持仓绑定的跟踪指数不一致，请先编辑持仓', 'err'); return; }
     var uni = (S.view && S.view.universe) || [];
     if (!uni.some(function (u) { return u.code === indexCode; })) { toast('估值库里找不到该指数', 'err'); return; }
-    if ((S.state.plans || []).some(function (p) { return p.active && p.index_code === indexCode; })) {
+    if ((S.state.plans || []).some(function (p) { return p.id !== editingId && p.active && p.index_code === indexCode; })) {
       toast('该指数已有一个进行中的定投计划，同一指数只保留一个', 'err');
       return;
     }
+    var freq = $('#pl_freq') ? $('#pl_freq').value : 'weekly';
+    if (['weekly', 'biweekly', 'monthly'].indexOf(freq) < 0) { toast('请选择定投周期（每周/每两周/每月）', 'err'); return; }
+    var amount = Number($('#pl_amount') ? $('#pl_amount').value : '');
+    if (!isFinite(amount) || amount < 1) { toast('请填写不少于 1 元的每期定投金额', 'err'); return; }
+    if (amount > 10000000) { toast('每期定投金额过大（上限 1000 万元）', 'err'); return; }
+    amount = Math.round(amount * 100) / 100;
     var source = $('#pl_source').value === 'ammo' ? 'ammo' : 'external';
     var ammoHoldingId = null;
     if (source === 'ammo') {
       var aSel = $('#pl_ammo');
       ammoHoldingId = (aSel && aSel.value) || null;
     }
-    var plan = {
-      id: newId('p'), holding_id: hid, index_code: indexCode, source: source,
-      ammo_holding_id: ammoHoldingId, active: true,
-      created_at: new Date().toISOString(), start_asof: (S.view && S.view.data.asof) || '', note: ''
-    };
+    var currentAsof = (S.view && S.view.data && S.view.data.asof) || '';
     var nextHoldings = (S.state.holdings || []).slice();
     var pos = nextHoldings.findIndex(function (x) { return x.id === hid; });
     if (pos >= 0 && !nextHoldings[pos].index_code) {
       nextHoldings[pos] = Object.assign({}, nextHoldings[pos], { index_code: indexCode });
     }
     var nextPlans = (S.state.plans || []).slice();
-    nextPlans.push(plan);
+    if (editingId) {
+      var posPlan = nextPlans.findIndex(function (x) { return x.id === editingId; });
+      if (posPlan < 0) { toast('找不到这个定投计划', 'err'); return; }
+      nextPlans[posPlan] = Object.assign({}, nextPlans[posPlan], {
+        holding_id: hid, index_code: indexCode, source: source, ammo_holding_id: ammoHoldingId,
+        exec_mode: 'custom', custom_freq: freq, custom_amount: amount,
+        start_asof: currentAsof || nextPlans[posPlan].start_asof || ''
+      });
+    } else {
+      nextPlans.push({
+        id: newId('p'), holding_id: hid, index_code: indexCode, source: source,
+        ammo_holding_id: ammoHoldingId, active: true,
+        created_at: new Date().toISOString(), start_asof: currentAsof, note: '',
+        exec_mode: 'custom', custom_freq: freq, custom_amount: amount
+      });
+    }
     var j = await persist({ holdings: nextHoldings, plans: nextPlans });
     if (j) closeModal();
   }
@@ -1290,6 +1350,7 @@
     'lookup-fund': async function (btn) { await withBusy(btn, lookupForModal); },
     'open-plan-modal': function () { openPlanModal(null, {}); },
     'plan-save': async function (btn) { await withBusy(btn, savePlanFromModal); },
+    'plan-edit': function (btn) { openPlanModal(null, { editPlanId: btn.dataset.id }); },
     'plan-toggle': async function (btn) { await togglePlan(btn.dataset.id); },
     'plan-delete': async function (btn) { await deletePlan(btn.dataset.id); },
     'sell-confirm': async function (btn) { await withBusy(btn, function () { return confirmSell(btn.dataset.index); }); },

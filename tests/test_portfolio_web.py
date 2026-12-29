@@ -40,12 +40,20 @@ def _cash(hid, name, bucket, amount):
     }
 
 
-def _plan(pid, hid, index_code, start_asof="2026-12-18"):
-    return {
+def _plan(pid, hid, index_code, start_asof="2026-12-18", *, exec_mode="legacy",
+          custom_freq=None, custom_amount=0.0):
+    p = {
         "id": pid, "holding_id": hid, "index_code": index_code, "source": "external",
         "ammo_holding_id": None, "active": True, "start_asof": start_asof,
         "created_at": "2026-12-18T00:00:00+00:00", "note": "",
     }
+    if exec_mode == "legacy":
+        p["exec_mode"] = "legacy"
+    else:
+        p["exec_mode"] = "custom"
+        p["custom_freq"] = custom_freq or "weekly"
+        p["custom_amount"] = custom_amount
+    return p
 
 
 def _quote(code, day, nav=1.0):
@@ -135,7 +143,18 @@ def _fixture():
     sq_locked_state["a0_lock"] = {"quarter": "2026Q4", "a0": 5450.0}
     sq_locked_state["settings"]["initial_asset"] = 5450.0
     sq40locked = {"state": sq_locked_state, "view": pa.build_view(sq_locked_state, market, quotes, today=ASOF)}
-    return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait, "sq40locked": sq40locked}
+
+    # 自定义定投夹具：已设置每月 500 元，处于待净值状态；参考档位/参考金额照常展示。
+    custom_state = copy.deepcopy(st)
+    custom_state["holdings"].append(_fund("h11", "025505", "自定义定投测试", "ammo_index", "IDX20", 10.0))
+    custom_state["plans"].append(_plan("p11", "h11", "IDX20", start_asof="2026-11-27",
+                                       exec_mode="custom", custom_freq="monthly",
+                                       custom_amount=500.0))
+    custom_quotes = copy.deepcopy(quotes)
+    custom_quotes["025505"] = _quote("025505", ASOF, 1.0)
+    custom = {"state": custom_state, "view": pa.build_view(custom_state, market, custom_quotes, today=ASOF)}
+    return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait,
+            "sq40locked": sq40locked, "custom": custom}
 
 
 def test_portfolio_frontend_smoke(tmp_path):

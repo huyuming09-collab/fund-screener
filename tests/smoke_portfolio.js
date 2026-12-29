@@ -228,4 +228,16 @@ chk('SQ40 已锁定显示季度锁定 A0，季内不再提示预览',
   && !sqLockedSettings.includes('A0 = ¥5,450（2026Q4 未锁定')
   && sqLockedPlans.includes('季内用该锁定值') && !sqLockedPlans.includes('当前为预览'));
 
+// 6) 自定义定投：实际周期/固定金额 + 参考档位/金额只展示
+renderFixture('custom');
+const cuPlans = htmlOf('secPlans');
+chk('自定义计划显示实际金额、周期、待净值状态和参考金额',
+  cuPlans.includes('¥500.00') && cuPlans.includes('每月') && cuPlans.includes('待净值')
+  && cuPlans.includes('参考：1 份 · ¥120')
+  && cuPlans.includes('实际买入按每只计划自己设置的周期和每期金额自动记账'));
+chk('定投计划提供修改入口', cuPlans.includes('data-action="plan-edit"') && cuPlans.includes('>修改</button>'));
+chk('计划弹窗包含周期与金额字段',
+  source.includes('id="pl_freq"') && source.includes('id="pl_amount"')
+  && source.includes('每期定投金额（元）') && source.includes("exec_mode: 'custom'"));
+
 console.log('SMOKE PASS: ' + checks + ' checks');
