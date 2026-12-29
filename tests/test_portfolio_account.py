@@ -217,24 +217,40 @@ def test_allocation_and_rebalance_plan():
     assert alloc["ammo"]["components"] == {"index": 10000.0, "active": 6000.0, "cash": 45000.0}
     assert alloc["bond"]["deficit"] == 2000.0
     assert alloc["bond"]["above_floor"] is False
-    # 顶部分类三桶：红利低波（三子桶合并）、债券底仓（底线）、流动仓位（参考、不参与再平衡）
+    # 子桶显示名：固定仓/债券/指数用短名；完整 bucket_label 保留给信号与识别
+    assert rows["dividend"]["label"] == "红利低波100" and rows["dividend"]["bucket_label"] == "红利低波100"
+    assert rows["fcf"]["label"] == "自由现金流" and rows["value100"]["label"] == "国证价值100"
+    assert rows["bond"]["label"] == "底仓" and rows["bond"]["bucket_label"] == "债券底仓"
+    assert rows["ammo_cash"]["label"] == "灵活仓" and rows["ammo_cash"]["bucket_label"] == "弹药·债券基金"
+    assert rows["ammo_active"]["label"] == "主动" and rows["ammo_active"]["bucket_label"] == "弹药·主动权益"
+    assert rows["ammo_index"]["label"] == "被动" and rows["ammo_index"]["bucket_label"] == "弹药·已投指数"
+    # 顶部分类三桶：红利（三子桶合并，目标30%）、债券（底仓+灵活仓，不设顶层目标）、
+    # 指数（主动+被动，不设顶层目标）；弹药合计仍参考60%
     groups = {g["group"]: g for g in alloc["groups"]}
-    assert [g["group"] for g in alloc["groups"]] == ["dividend_lowvol", "bond", "flow"]
-    gdiv = groups["dividend_lowvol"]
-    assert gdiv["label"] == "红利低波" and gdiv["role"] == "target"
+    assert [g["group"] for g in alloc["groups"]] == ["dividend", "bond", "index"]
+    assert [g["label"] for g in alloc["groups"]] == ["红利", "债券", "指数"]
+    gdiv = groups["dividend"]
+    assert gdiv["label"] == "红利" and gdiv["role"] == "target"
     assert [c["bucket"] for c in gdiv["children"]] == ["dividend", "fcf", "value100"]
+    assert [c["label"] for c in gdiv["children"]] == ["红利低波100", "自由现金流", "国证价值100"]
     assert gdiv["amount"] == 31000.0 and gdiv["weight"] == pytest.approx(0.31)
     assert gdiv["target_weight"] == pytest.approx(0.30) and gdiv["diff_amount"] == 1000.0
     assert gdiv["deviation_pp"] == pytest.approx(1.0)
     gbond = groups["bond"]
-    assert [c["bucket"] for c in gbond["children"]] == ["bond"]
-    assert gbond["amount"] == 8000.0 and gbond["weight"] == pytest.approx(0.08)
-    assert gbond["target_weight"] == pytest.approx(0.10) and gbond["diff_amount"] == -2000.0
-    gflow = groups["flow"]
-    assert [c["bucket"] for c in gflow["children"]] == ["ammo_index", "ammo_active", "ammo_cash"]
-    assert gflow["amount"] == 61000.0 and gflow["weight"] == pytest.approx(0.61)
-    assert gflow["target_weight"] == pytest.approx(0.60) and gflow["reference"] is True
-    assert gflow["target_amount"] is None and gflow["diff_amount"] is None
+    assert gbond["label"] == "债券" and gbond["role"] == "mixed"
+    assert [c["bucket"] for c in gbond["children"]] == ["bond", "ammo_cash"]
+    assert [c["label"] for c in gbond["children"]] == ["底仓", "灵活仓"]
+    assert gbond["amount"] == 53000.0 and gbond["weight"] == pytest.approx(0.53)
+    assert gbond["target_weight"] is None and gbond["reference"] is False
+    assert gbond["target_amount"] is None and gbond["deviation_pp"] is None and gbond["diff_amount"] is None
+    gidx = groups["index"]
+    assert gidx["label"] == "指数" and gidx["role"] == "flex"
+    assert [c["bucket"] for c in gidx["children"]] == ["ammo_active", "ammo_index"]
+    assert [c["label"] for c in gidx["children"]] == ["主动", "被动"]
+    assert gidx["amount"] == 16000.0 and gidx["weight"] == pytest.approx(0.16)
+    assert gidx["target_weight"] is None and gidx["reference"] is False
+    assert gidx["target_amount"] is None and gidx["deviation_pp"] is None and gidx["diff_amount"] is None
+    assert alloc["ammo"]["target_weight"] == pytest.approx(0.60) and alloc["ammo"]["reference"] is True
     assert sum(g["amount"] for g in alloc["groups"]) == pytest.approx(alloc["total"])
     assert sum(g["weight"] for g in alloc["groups"]) == pytest.approx(1.0)
 
@@ -488,7 +504,7 @@ def test_wait_unit_when_a0_missing_never_shows_zero_yuan_buy():
     assert stale["fresh"] is False and stale["history_label"] == "近10年"
 
 
-def test_a0_auto_buys_using_current_total_then_refreshes_stored_total():
+def test_a0_auto_locks_quarterly_then_relocks_next_quarter():
     idx = mk_idx("IDX1", "低估行业", 8.0)  # k=3
     market = mk_market(idx)
     # 最新净值 12-28 为 1.10 × 100000 份 = 当前总资产 110000；旧 initial_asset=999 应被忽略
@@ -499,16 +515,32 @@ def test_a0_auto_buys_using_current_total_then_refreshes_stored_total():
     view0 = pa.build_view(st, market, quotes)
     assert view0["unit"]["a0_mode"] == "auto" and view0["unit"]["a0"] == 110000.0
     assert view0["plans"][0]["amount"] == 380.0
-    # 自动记账只按本周开始时总资产计一次 U；买入 380 元 / 1.10 份后刷新落盘总资产
+    assert view0["unit"]["a0_locked"] is False and view0["unit"]["a0_quarter"] == "2026Q4"
+    # 本季首个处理的周按当时总资产锁定 A0；买入 380 元 / 1.10 份后季内不改基数
     st, events = pa.process_week(st, market, quotes)
     t = st["trades"][0]
     assert t["amount"] == 380.0 and t["date"] == "2026-12-28"
     assert st["settings"]["a0_mode"] == "auto"
-    assert st["settings"]["initial_asset"] == pytest.approx(110380.0, abs=0.02)
-    # 刷新后的总资产用于下一次视图的 U
+    assert st["a0_lock"] == {"quarter": "2026Q4", "a0": 110000.0}
+    assert st["settings"]["initial_asset"] == pytest.approx(110000.0, abs=0.02)
+    assert t["meta"]["a0"] == pytest.approx(110000.0) and t["meta"]["a0_locked"] is True
+    assert t["meta"]["a0_quarter"] == "2026Q4"
+    # 同季总资产变成 110380（含买入），仍用锁定的 110000，不随净值/买入复算
     view1 = pa.build_view(st, market, quotes)
-    assert view1["unit"]["a0"] == pytest.approx(110380.0, abs=0.02)
-    assert view1["unit"]["unit"] == pytest.approx(110380.0 * 0.005 * 12 / 52, abs=0.01)
+    assert view1["unit"]["a0"] == pytest.approx(110000.0, abs=0.02)
+    assert view1["unit"]["a0_locked"] is True
+    assert view1["unit"]["unit"] == pytest.approx(110000.0 * 0.005 * 12 / 52, abs=0.01)
+    # 下一季首个数据周：按当时总资产 110380 重锁，第二周视情况使用新 A0
+    market2 = mk_market(mk_idx("IDX1", "低估行业", 30.0, vdate="2027-01-08"), asof="2027-01-08")
+    preview2 = pa.build_view(st, market2, quotes)
+    assert preview2["unit"]["a0"] == pytest.approx(110380.0, abs=0.02)
+    assert preview2["unit"]["a0_locked"] is False and preview2["unit"]["a0_quarter"] == "2027Q1"
+    st, _ = pa.process_week(st, market2, quotes)
+    assert st["a0_lock"] == {"quarter": "2027Q1", "a0": 110380.0}
+    assert st["settings"]["initial_asset"] == pytest.approx(110380.0, abs=0.02)
+    view2 = pa.build_view(st, market2, quotes)
+    assert view2["unit"]["a0"] == pytest.approx(110380.0, abs=0.02)
+    assert view2["unit"]["a0_locked"] is True and view2["unit"]["a0_quarter"] == "2027Q1"
 
 
 def test_a0_auto_zero_total_warns_without_asking_for_old_fixed_a0():
@@ -516,7 +548,7 @@ def test_a0_auto_zero_total_warns_without_asking_for_old_fixed_a0():
     st = pa.default_state()
     view = pa.build_view(st, market, {})
     assert view["unit"]["a0_mode"] == "auto" and view["unit"]["unit"] == 0.0
-    assert any("A0 自动取当前总资产" in x for x in view["warnings"])
+    assert any("A0 每季度按当时总资产锁定" in x for x in view["warnings"])
     assert not any("还没设置每份基数" in x for x in view["warnings"])
 
 
@@ -895,22 +927,30 @@ def test_sq40_is_default_and_classic_still_supported():
         56993.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
 
 
-def test_sq40_a0_is_current_total_and_ignores_legacy_inputs():
-    st, _ = _sq40_state(4, a0=56993.0)
+def test_sq40_a0_previews_current_total_then_locks_quarter_and_ignores_legacy_inputs():
+    st, market = _sq40_state(4, a0=56993.0)
     st["settings"]["a0_mode"] = "fixed"
     st["settings"]["initial_asset"] = 12345.0
     st["settings"]["sq40_a0"] = 777.0
     st["settings"]["unit_override"] = 500.0
     u = pa.effective_unit_info(st, st["settings"], ASOF, total=999999.0)
     assert u["a0"] == pytest.approx(999999.0) and u["a0_mode"] == "auto"
+    assert u["a0_locked"] is False and u["a0_quarter"] == "2026Q4"
     assert u["source"] == "sq40" and u["override"] is None
     assert u["unit"] == pytest.approx(999999.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
     assert u["sq40"]["n"] == 4
-    # 总资产变化，SQ40 的 A0 与每份金额随之变化（旧 sq40_a0/initial_asset 均不再生效）
+    # 未锁定前是预览：可随当前总资产变化（旧 sq40_a0/initial_asset 仍不生效）
     u2 = pa.effective_unit_info(st, st["settings"], ASOF, total=50000.0)
     assert u2["a0"] == pytest.approx(50000.0)
     assert u2["unit"] == pytest.approx(50000.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
     assert u2["unit"] < u["unit"] and u2["sq40"]["base_monthly"] < u["sq40"]["base_monthly"]
+    # 首个处理周按当时总资产 56993 锁定，之后同季即使总资产变 999999 也沿用锁定值
+    st, _ = pa.process_week(st, market, {})
+    assert st["a0_lock"] == {"quarter": "2026Q4", "a0": 56993.0}
+    u3 = pa.effective_unit_info(st, st["settings"], ASOF, total=999999.0)
+    assert u3["a0"] == pytest.approx(56993.0) and u3["a0_locked"] is True
+    assert u3["unit"] == pytest.approx(56993.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
+    assert u3["a0_mode"] == "auto" and u3["source"] == "sq40" and u3["override"] is None
 
 
 def test_sq40_process_week_monthly_n_lock_and_new_month():
@@ -932,7 +972,9 @@ def test_sq40_process_week_monthly_n_lock_and_new_month():
     assert t["meta"]["unit"] == pytest.approx(weekly4, abs=1e-3)
     assert st["sq40"] == {"month": "2026-12", "n": 4, "n_raw": 4}
     total_after_1 = 56993.0 + 80.0                 # 外部资金买入后总资产增加
-    assert st["settings"]["initial_asset"] == pytest.approx(total_after_1, abs=0.01)
+    assert st["a0_lock"] == {"quarter": "2026Q4", "a0": 56993.0}
+    assert st["settings"]["initial_asset"] == pytest.approx(56993.0, abs=0.01)
+    assert t["meta"]["a0_quarter"] == "2026Q4" and t["meta"]["a0_locked"] is True
 
     # 月中新进第 5 只（计划生效），N 按月初锁定的 4 算，不立刻改基数
     st["holdings"].append(fund_h("h5", "025495", "ammo_index", 0.0, "IDX5"))
@@ -944,7 +986,9 @@ def test_sq40_process_week_monthly_n_lock_and_new_month():
     assert st["sq40"]["n"] == 4 and st["sq40"]["n_raw"] == 5  # N 锁 4；参与只数实时 5
     u_mid = pa.effective_unit_info(st, st["settings"], w2, total=total_after_1)
     assert u_mid["sq40"]["n"] == 4 and u_mid["sq40"]["n_raw"] == 5 and u_mid["sq40"]["locked"] is True
-    assert u_mid["a0"] == pytest.approx(total_after_1)
+    assert u_mid["a0"] == pytest.approx(56993.0) and u_mid["a0_locked"] is True
+    assert u_mid["a0_quarter"] == "2026Q4"
+    assert st["settings"]["initial_asset"] == pytest.approx(56993.0, abs=0.01)
     assert st["processed"]["p5"][w2]["action"] == "none"
 
     # 新月首个数据周：按当前 5 只重算 N，下一周每只基数上调
@@ -954,17 +998,20 @@ def test_sq40_process_week_monthly_n_lock_and_new_month():
           "025495": quote("025495", [("2027-01-11", 1.0)])}
     st, _ = pa.process_week(st, m3, q3)
     assert st["sq40"] == {"month": "2027-01", "n": 5, "n_raw": 5}
-    # 新月 A0 = 月初当前总资产（含第一笔 80 元买入），不是旧 fixed sq40_a0
+    # 跨入新季：A0 按新季首个数据周的总资产（含第一笔 80 元买入）重锁，不是旧 fixed sq40_a0
+    assert st["a0_lock"] == {"quarter": "2027Q1", "a0": total_after_1}
     base5 = total_after_1 * 0.004 / math.sqrt(5)
     assert st["trades"][-1]["amount"] == pa.round_to_10(base5 * 12 / 52 * 3)
     t3 = st["trades"][-1]
     assert t3["meta"]["sq40_n"] == 5 and t3["meta"]["a0"] == pytest.approx(total_after_1)
+    assert t3["meta"]["a0_quarter"] == "2027Q1" and t3["meta"]["a0_locked"] is True
     assert t3["meta"]["base_monthly"] == pytest.approx(base5, abs=0.01)
     total_after_3 = total_after_1 + t3["amount"]
-    assert st["settings"]["initial_asset"] == pytest.approx(total_after_3, abs=0.01)
-    # 同步后的页面按最新总资产显示下周口径（买入使总资产略增）
+    assert st["settings"]["initial_asset"] == pytest.approx(total_after_1, abs=0.01)
+    # 同季买入后总资产略增到 total_after_3，页面仍用新季锁定的 total_after_1
     assert pa.effective_unit_info(st, st["settings"], w3, total=total_after_3)["unit"] == pytest.approx(
-        total_after_3 * 0.004 / math.sqrt(5) * 12 / 52, abs=1e-3)
+        total_after_1 * 0.004 / math.sqrt(5) * 12 / 52, abs=1e-3)
+    assert pa.effective_unit_info(st, st["settings"], w3, total=total_after_3)["a0"] == pytest.approx(total_after_1)
 
 
 def test_sq40_process_week_uses_total_and_records_trade_meta():
@@ -981,10 +1028,13 @@ def test_sq40_process_week_uses_total_and_records_trade_meta():
     assert t["meta"]["base_monthly"] == pytest.approx(base4, abs=0.01)
     assert t["meta"]["unit"] == pytest.approx(base4 * 12 / 52, abs=1e-3)
     assert st["settings"]["sq40_a0"] == 0.0        # 旧字段不再写入
-    # auto 口径同步后把最新总资产（56993+80）落盘，仅作离线兜底；本月 A0 仍以同步前为准
+    # 当季 A0 保持锁定值 56993，买入后不再用最新总资产覆盖
     total_after = 56993.0 + 80.0
-    assert st["settings"]["initial_asset"] == pytest.approx(total_after, abs=0.01)
-    assert pa.effective_unit_info(st, st["settings"], ASOF, total=total_after)["a0"] == pytest.approx(total_after)
+    assert st["settings"]["initial_asset"] == pytest.approx(56993.0, abs=0.01)
+    assert st["a0_lock"] == {"quarter": "2026Q4", "a0": 56993.0}
+    assert t["meta"]["a0_quarter"] == "2026Q4" and t["meta"]["a0_locked"] is True
+    u_after = pa.effective_unit_info(st, st["settings"], ASOF, total=total_after)
+    assert u_after["a0"] == pytest.approx(56993.0) and u_after["a0_locked"] is True
 
 
 def test_sq40_buys_lowest_p_first_and_respects_ammo_cap():
@@ -1019,6 +1069,7 @@ def test_sq40_missing_a0_waits_and_view_exposes_fields():
     st, market = _sq40_state(4, a0=0.0, p=8.0)
     v = pa.build_view(st, market, {})
     assert v["unit"]["dca_mode"] == "sq40" and v["unit"]["unit"] == 0.0
+    assert v["unit"]["a0_locked"] is False and v["unit"]["a0_quarter"] == "2026Q4"
     assert any("SQ40" in w for w in v["warnings"])
     pv = v["plans"][0]
     assert pv["week_status"] == "wait_unit" and pv["week_label"] == "待算每份基数"
@@ -1027,6 +1078,7 @@ def test_sq40_missing_a0_waits_and_view_exposes_fields():
     assert sig["status"] == "wait_unit" and sig["status_label"] == "待算每份基数"
     st2, events = pa.process_week(st, market, {})
     assert st2["trades"] == [] and events == []
+    assert st2.get("a0_lock", {}) == {}, "总资产为 0 时不锁定 A0，等补齐后再锁"
 
     st3, market3 = _sq40_state(6, a0=56993.0, p=8.0)
     v3 = pa.build_view(st3, market3, {})
@@ -1066,3 +1118,8 @@ def test_sq40_merge_editable_validation_and_switch():
     st7["sq40"] = {"month": "2026-12", "n": 4, "n_raw": 4}
     st8, _ = pa.merge_editable(st7, {"settings": {"dca_mode": "sq40"}})
     assert st8["sq40"] == {"month": "2026-12", "n": 4, "n_raw": 4}
+    # 保存设置/持仓也不会清掉已有的 A0 季度锁定
+    st9 = copy.deepcopy(st7)
+    st9["a0_lock"] = {"quarter": "2026Q4", "a0": 56993.0}
+    st10, errs10 = pa.merge_editable(st9, {"settings": {"dca_mode": "sq40"}})
+    assert errs10 == [] and st10["a0_lock"] == {"quarter": "2026Q4", "a0": 56993.0}

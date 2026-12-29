@@ -220,7 +220,10 @@
     if (!g) return '';
     if (g.role === 'target') return '目标 ' + fmtPct(g.target_weight, 0);
     if (g.role === 'floor') return '底线 ' + fmtPct(g.target_weight, 0);
-    return '参考 ' + fmtPct(g.target_weight, 0) + ' · 不参与再平衡';
+    if (g.role === 'mixed') return '底仓 + 灵活仓 · 不设目标';
+    if (g.role === 'flex') return '主动 + 被动 · 不设目标';
+    if (g.reference && g.target_weight != null) return '参考 ' + fmtPct(g.target_weight, 0) + ' · 不参与再平衡';
+    return '不设目标';
   }
 
   function topGroupDev(g) {
@@ -257,10 +260,10 @@
         + '<div class="split-dev">' + esc(topGroupDev(g)) + '</div></a>';
     });
     html += '</div></div>';
-    html += '<details class="help"><summary>口径说明</summary><p>红利低波目标 30%（红利低波100 20% + 自由现金流 5% + 国证价值100 5%），债券底仓底线 10%，流动仓位参考 60%（不参与再平衡）。按桶归类，未穿透基金持仓：固收+ 基金归在债桶时，其股票敞口不计入权益。自动记账只写本页模拟持仓，不会向基金公司下单；实际成交后请核对持仓。</p></details>';
+    html += '<details class="help"><summary>口径说明</summary><p>三顶桶：红利目标 30%（红利低波100 20% + 自由现金流 5% + 国证价值100 5%）；债券不设顶层目标，分底仓（只补不卖，参考底线 10%）与灵活仓（弹药·债券基金）；指数不设目标，分主动（弹药·主动权益）与被动（弹药·已投指数）。弹药合计参考 60%、不参与再平衡。红利三部分按目标做季度再平衡；资金不够时先补低配部分，债券底仓只补不卖，灵活仓与指数桶只作为弹药不参与再平衡。按桶归类，未穿透基金持仓：固收+ 基金归在债桶时，其股票敞口不计入权益。自动记账只写本页模拟持仓，不会向基金公司下单；实际成交后请核对持仓。</p></details>';
     if (!(v.unit && v.unit.unit > 0)) {
       if (sq40Mode()) {
-        html += '<div class="notice-inline"><span>SQ40 的 A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出。请检查持仓。</span>'
+        html += '<div class="notice-inline"><span>SQ40 的 A0 每季度按当时总资产锁定一次；本季尚未锁定且当前总资产为 0 或持仓缺少净值，每份金额暂时算不出。请检查持仓。</span>'
           + '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button></div>';
       } else if (v.unit && v.unit.a0_mode === 'auto') {
         html += '<div class="notice-inline"><span>总资产为 0 或缺净值，每份金额暂时算不出。</span>'
@@ -299,7 +302,7 @@
           html += '<div class="rb-gap"><span>' + (r.side === 'sell' ? '<span class="badge red">卖</span> ' : '') + esc(r.label) + '</span><b>' + bits.join(' · ') + '</b></div>';
         });
         html += '</div>';
-        html += '<details class="help"><summary>再平衡说明</summary><p>只提示参考，不自动调仓。可用弹药 = 弹药·债券基金；卖出回款优先补缺口。债券底仓只补不卖；弹药不参与平衡。</p></details>';
+        html += '<details class="help"><summary>再平衡说明</summary><p>只提示参考，不自动调仓。只对红利三部分（20% / 5% / 5%）做季度再平衡：优先用弹药·债券基金（灵活仓）补低配，卖出回款也优先补缺口；债券底仓只补不卖。债券桶与指数桶不设顶层目标；灵活仓和指数桶里的主动/被动都是弹药，不参与再平衡。</p></details>';
       }
       html += '</div>';
     }
@@ -313,7 +316,10 @@
     var v = S.view, a = v.allocation, hs = a.holdings || [];
     if (!hs.length) { el.innerHTML = ''; return; }
     function subRule(r) {
-      if (r.role === 'flex') return '流动仓位明细 · 不计目标';
+      if (r.bucket === 'ammo_cash') return '债券中的灵活仓 · 不设目标';
+      if (r.bucket === 'ammo_active') return '指数中的主动仓位 · 不设目标';
+      if (r.bucket === 'ammo_index') return '指数中的被动仓位 · 不设目标';
+      if (r.role === 'flex') return '不设目标';
       if (r.role === 'floor') return '底线 ' + fmtPct(r.target_weight, 0) + ' · 只补不卖';
       if (r.target_weight != null) return '目标 ' + fmtPct(r.target_weight, 0);
       return '';
@@ -352,12 +358,16 @@
   }
 
   function sq40PreviewText(a0) {
-    var meta = (S.view && S.view.unit && S.view.unit.sq40) || {};
-    if (!(Number(a0) > 0) || meta.n == null) return 'SQ40 的 A0 自动取当前总资产；当前总资产为 0 或持仓缺少净值，暂未算出每份金额，补齐后自动计算。';
+    var u = (S.view && S.view.unit) || {};
+    var meta = u.sq40 || {};
+    if (!(Number(a0) > 0) || meta.n == null) return 'SQ40 的 A0 每季度按当时总资产锁定一次；本季尚未锁定且当前总资产为 0 或持仓缺少净值，暂未算出每份金额，补齐后自动计算。';
     var n = Number(meta.n), base = Number(a0) * 0.004 / Math.sqrt(n), wk = base * 12 / 52;
     var tiers = [5, 3, 2, 1].map(function (k) { return k + ' 份 ¥' + (Math.round(wk * k / 10) * 10); }).join(' · ');
     var locked = meta.locked ? '本月已锁定' : '本月未锁定（按当前参与只数预览）';
-    return 'A0 = ¥' + fmtMoney(a0, 0) + '（当前总资产，自动取）· N=' + n + '（参与 ' + (meta.n_raw != null ? meta.n_raw : n) + ' 只，' + locked + '）· 每只每月 1 份基数 ¥'
+    var a0State = u.a0_locked
+      ? (u.a0_quarter || '本季') + ' 已季度锁定，季内不变'
+      : (u.a0_quarter || '本季') + ' 未锁定，按当前总资产预览，首个处理周锁定';
+    return 'A0 = ¥' + fmtMoney(a0, 0) + '（' + a0State + '）· N=' + n + '（参与 ' + (meta.n_raw != null ? meta.n_raw : n) + ' 只，' + locked + '）· 每只每月 1 份基数 ¥'
       + base.toFixed(2) + ' · 周每份 U ¥' + wk.toFixed(2) + ' · 当周到档（10 元取整）：' + tiers + '。';
   }
 
@@ -463,7 +473,7 @@
       var sqm = u.sq40 || {};
       html += '<div class="rule-line"><span class="u-badge">SQ40 · 每只每份 U ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '</span>'
         + '<span class="rule-txt">参与 ' + (sqm.n_raw != null ? sqm.n_raw : '—') + ' 只（N=' + (sqm.n != null ? sqm.n : '—') + '，每月首周锁定）'
-        + ' · 每只每月 1 份基数 ' + (u.unit > 0 ? '¥' + fmtMoney(sqm.base_monthly || 0) : '待算每份基数') + '（0.4%×总资产÷√N，总资产自动取）'
+        + ' · 每只每月 1 份基数 ' + (u.unit > 0 ? '¥' + fmtMoney(sqm.base_monthly || 0) : '待算每份基数') + '（0.4%×A0÷√N；A0 每季首个处理周按当时总资产锁定，季内用该锁定值' + (u.a0_locked ? '' : '，当前为预览') + '）'
         + ' · ≤5 买 5 份 · ≤10 买 3 份 · ≤15 买 2 份 · ≤20 买 1 份；首次 ≥80 分 6 周卖完。</span></div>';
     } else {
       html += '<div class="rule-line"><span class="u-badge">每份 U ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '</span>'
@@ -695,19 +705,19 @@
     var auto = !sq && !(u.a0_mode === 'fixed');
     var a0Now = Number(u.a0) > 0 ? u.a0 : (Number((v.allocation || {}).total) || 0);
     var classicHint = '当前 U = ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '（'
-      + esc(u.source === 'override' ? '自定义覆盖' : (u.a0_mode === 'auto' ? 'A0 自动 = 当前总资产' : 'A0 固定') + ' × 0.5% × 12 ÷ 52' + (u.a0 > 0 ? '，A0 = ¥' + fmtMoney(u.a0) : '')) + '）。';
-    var html = '<div class="card">' + head('设置与数据', 'SQ40 为默认规则：A0 自动取当前总资产（每次同步更新），不需要手填；只决定每份金额，不会自动扣款；数据保存在本机仓库 data/ 下的忽略文件里。', '');
+      + esc(u.source === 'override' ? '自定义覆盖' : (u.a0_mode === 'auto' ? (u.a0_locked ? 'A0 自动（本季已锁定）' : 'A0 自动（按当前总资产预览）') : 'A0 固定') + ' × 0.5% × 12 ÷ 52' + (u.a0 > 0 ? '，A0 = ¥' + fmtMoney(u.a0) : '')) + '）。';
+    var html = '<div class="card">' + head('设置与数据', 'SQ40 为默认规则：A0 每季度按当时总资产锁定一次（当季首个处理周锁定，季内买入、涨跌和新资金都不改变），不需要手填；只决定每份金额，不会自动扣款；数据保存在本机仓库 data/ 下的忽略文件里。', '');
     html += '<div class="settings-grid">';
     html += '<div class="form-card"><h3>定投金额</h3>';
     if (sq) {
       html += '<div class="rule-readonly"><span class="u-badge">SQ40</span><b>按参与只数 N 定每只基数</b></div>'
-        + '<p class="form-hint">每只每月 1 份基数 = 总资产 A0 × 0.4% ÷ √N；当周每份 U = 月基数 × 12 ÷ 52。A0 自动取每次同步开始时的总资产（三桶全部持仓合计）。</p>'
+        + '<p class="form-hint">每只每月 1 份基数 = 锁定 A0 × 0.4% ÷ √N；当周每份 U = 月基数 × 12 ÷ 52。A0 在每季首个处理周按当时总资产（三桶全部持仓合计）锁定一次，季内不变；本季未锁定时显示的是按当前总资产预览。</p>'
         + '<p class="form-hint" id="setPreviewSq40">' + sq40PreviewText(a0Now) + '</p>'
-        + '<p class="form-hint">SQ40 口径：N = 参与中（未暂停、已过生效周）的去重指数只数，钳在 3–8；每月首个数据周锁定，月中进出下月才改基数。退出定投后不再计入 N，持仓留在桶里等回本或高估卖出。每份金额维持 10 元取整；ammo 限额、地板、p ≥ 80 六周卖出等硬约束沿用现行。新计划从下一数据周生效。</p>';
+        + '<p class="form-hint">SQ40 口径：N = 参与中（未暂停、已过生效周）的去重指数只数，钳在 3–8；每月首个数据周锁定，月中进出下月才改基数。A0 每季首个处理周锁定，季内不再随总资产变化。退出定投后不再计入 N，持仓留在桶里等回本或高估卖出。每份金额维持 10 元取整；ammo 限额、地板、p ≥ 80 六周卖出等硬约束沿用现行。新计划从下一数据周生效。</p>';
     } else {
       html += '<div class="notice-inline"><span>当前为旧版 classic 口径，仅用于旧备份兼容；新同步和新状态默认使用 SQ40。</span></div>'
         + '<div id="classicDcaFields">'
-        + '<div class="form-row"><label><input id="setA0Auto" type="checkbox"' + (auto ? ' checked' : '') + '> A0 自动 = 当前总资产</label></div>'
+        + '<div class="form-row"><label><input id="setA0Auto" type="checkbox"' + (auto ? ' checked' : '') + '> A0 每季度自动按当时总资产锁定（取消则用固定 A0）</label></div>'
         + '<div class="form-row" id="a0FixedRow"' + (auto ? ' style="display:none"' : '') + '><label>固定 A0（元）</label><input id="setA0" type="number" step="0.01" min="0" value="' + (Number(s.initial_asset) > 0 ? esc(s.initial_asset) : '') + '" placeholder="例如 100000"></div>'
         + '<div class="form-row"><label>自定义每份 U（元，留空按公式）</label><input id="setU" type="number" step="0.01" min="0" value="' + (s.unit_override != null ? esc(s.unit_override) : '') + '" placeholder="留空 = A0 × 0.5% × 12 ÷ 52"></div>'
         + '<p class="form-hint" id="setPreview">' + classicHint + '</p>'
@@ -773,7 +783,7 @@
 
     var buckets = (S.view && S.view.buckets) || [];
     function bucketOption(b) {
-      return '<option value="' + esc(b.bucket) + '"' + (b.bucket === h.bucket ? ' selected' : '') + '>' + esc(b.label) + '</option>';
+      return '<option value="' + esc(b.bucket) + '"' + (b.bucket === h.bucket ? ' selected' : '') + '>' + esc(b.child_label || b.label) + '</option>';
     }
     var groupOrder = [];
     buckets.forEach(function (b) { if (b.group && groupOrder.indexOf(b.group) < 0) groupOrder.push(b.group); });

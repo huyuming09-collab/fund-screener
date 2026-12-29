@@ -2,15 +2,16 @@
 """持仓与定投参考模块 · 核心计算（纯逻辑，不做文件/网络 I/O）。
 
 用户 2026-12-25 定档（全部来自用户口述，未经回测的新规则单独标注）：
-- 页面总览分三桶（各桶再列二级明细）：红利低波 30%（红利低波100 20%、自由现金流 5%、
-  国证价值100 5%，季度再平衡）；债券底仓 10%（只保下限、只补不卖）；流动仓位 60%
-  （参考比例，不做强制平衡，含 弹药·已投指数、弹药·主动权益、弹药·债券基金）。
-  **没有独立现金仓**——弹药就是放在债券基金和股票基金里的钱；主动基金算「弹药仓已用」的权益。
+- 页面总览分三桶（各桶再列二级明细）：红利 30%（红利低波100 20%、自由现金流 5%、
+  国证价值100 5%，季度再平衡）；债券（底仓 10% 下限、只补不卖；灵活仓=弹药·债券基金）；
+  指数（主动=弹药·主动权益；被动=弹药·已投指数）。弹药合计（指数主动+被动+债券灵活仓）
+  仍参考 60%、不参与再平衡。**没有独立现金仓**——弹药就是放在债券基金和股票基金里的钱。
 - 弹药·已投指数基金沿用 docs/45 回测规则：
   p<=5/10/15/20 → 本周买 5/3/2/1 份；p>=80 首次记该指数当前市值 S，
   之后每周卖 S/6 共 6 周；跌破 80 暂停、不重置；再次触发买入则卖出计划清零。
 - SQ40 为页面默认/实际使用的规则：每只每月 1 份基数 b = 0.4% × A0 ÷ √N，周每份
-  U = b × 12 / 52；A0 = 当前总资产（每次同步更新，不手填），N 为参与指数只数（3–8，月锁）；
+  U = b × 12 / 52；A0 = 每季首个数据周按当时总资产锁定一次（季内不变、跨季重锁，不手填；
+  classic auto 同规则），N 为参与指数只数（3–8，月锁）；
 - classic 旧公式（U = A0 × 0.5% × 12 / 52，可固定 A0/自定义 U）仅保留兼容旧备份与测试；
   每周金额四舍五入到 10 元（10 元一档）。
 - 固定仓（红利低波/自由现金流/国证价值100）不需要估值数据也能执行；
@@ -59,17 +60,26 @@ AMMO_REFERENCE_WEIGHT = 0.60
 FIXED_TOTAL_WEIGHT = 0.40
 
 # 页面顶层三桶（只用于展示/汇总，不改变 holdings.bucket 的 7 个内部代码与买卖规则）
+# 红利=目标30%；债券=底仓(10%下限)+灵活仓；指数=主动+被动（均不设顶层目标，不参与再平衡）
 TOP_GROUPS = (
-    {"group": "dividend_lowvol", "label": "红利低波", "role": "target",
+    {"group": "dividend", "label": "红利", "role": "target",
      "target_weight": 0.30, "children": ("dividend", "fcf", "value100")},
-    {"group": "bond", "label": "债券底仓", "role": "floor",
-     "target_weight": BOND_FLOOR_WEIGHT, "children": ("bond",)},
-    {"group": "flow", "label": "流动仓位", "role": "flex",
-     "target_weight": AMMO_REFERENCE_WEIGHT,
-     "children": ("ammo_index", "ammo_active", "ammo_cash"), "reference": True},
+    {"group": "bond", "label": "债券", "role": "mixed",
+     "target_weight": None, "children": ("bond", "ammo_cash")},
+    {"group": "index", "label": "指数", "role": "flex",
+     "target_weight": None, "children": ("ammo_active", "ammo_index")},
 )
 TOP_GROUP_BY_ID = {g["group"]: g for g in TOP_GROUPS}
 BUCKET_TO_TOP_GROUP = {b: g["group"] for g in TOP_GROUPS for b in g["children"]}
+TOP_CHILD_LABELS = {
+    "bond": "底仓",
+    "dividend": "红利低波100",
+    "fcf": "自由现金流",
+    "value100": "国证价值100",
+    "ammo_active": "主动",
+    "ammo_index": "被动",
+    "ammo_cash": "灵活仓",
+}
 
 UNIT_RATIO_PER_YEAR = 0.005          # 每份 = A0 × 0.5% / 年
 WEEKS_PER_YEAR = 52
@@ -295,6 +305,32 @@ def unit_info(settings: dict | None, total: float | None = None) -> dict:
     }
 
 
+def _a0_lock_snapshot(state: dict, asof: str | None) -> dict:
+    """A0 季度锁定快照：只认同一季度的锁定值，未锁定返回 a0=0。
+
+    季度用数据基准日（年月日）的 Q1–Q4，与 N 的自然月锁定相互独立。
+    """
+    q = quarter_key(asof or "")
+    rec = state.get("a0_lock") if isinstance(state.get("a0_lock"), dict) else {}
+    a0 = _num(rec.get("a0"), 0.0) if q and rec.get("quarter") == q else 0.0
+    if a0 > 0:
+        return {"quarter": q, "a0": round(a0, 2), "locked": True}
+    return {"quarter": q, "a0": 0.0, "locked": False}
+
+
+def _ensure_a0_lock(state: dict, asof: str | None, total_before: float) -> dict:
+    """每季首个数据周按当时总资产锁定 A0；同季沿用，跨季重锁。0 不锁定。"""
+    snap = _a0_lock_snapshot(state, asof)
+    if snap["locked"]:
+        return snap
+    q = snap["quarter"]
+    a0 = _num(total_before, 0.0)
+    if q and a0 > 0:
+        state["a0_lock"] = {"quarter": q, "a0": round(a0, 2)}
+        return {"quarter": q, "a0": round(a0, 2), "locked": True}
+    return snap
+
+
 def round_to_10(value: float) -> float:
     """四舍五入到 10 元（10 元一档）。"""
     v = _num(value, 0.0)
@@ -383,7 +419,8 @@ def _sq40_snapshot(state: dict, asof: str | None) -> dict:
 def _sq40_unit(a0: float, n_eff: int) -> tuple[float, float, float]:
     """SQ40：每只每月 1 份基数 b = 0.4%×A0÷√N，周每份 U = b×12/52。
 
-    返回 (a0, 月基数 b, 周每份 U)。A0 为传入的当前账户总资产；不大于 0 时返回全 0。
+    返回 (a0, 月基数 b, 周每份 U)。A0 为当季锁定的总资产（未锁定时预览用当前总资产）；
+    不大于 0 时返回全 0。
     """
     a0 = _num(a0, 0.0)
     if a0 <= 0:
@@ -395,14 +432,26 @@ def _sq40_unit(a0: float, n_eff: int) -> tuple[float, float, float]:
 
 def effective_unit_info(state: dict, settings: dict | None, asof: str | None,
                         total: float | None = None) -> dict:
-    """页面/记账共用的本周每份金额口径（classic 原样；sq40 用当月锁定的 N 与当前总资产 A0）。"""
+    """页面/记账共用的本周每份金额口径。
+
+    classic：fixed 用固定 A0 / override；auto 用当季锁定的 A0（未锁定时预览用当前总资产）。
+    sq40：用当月锁定的 N 与当季锁定的 A0（未锁定时预览用当前总资产）。
+    """
     s = settings or {}
+    lock = _a0_lock_snapshot(state, asof)
     if dca_mode(s) != "sq40":
-        out = unit_info(s, total=total)
+        if a0_mode(s) == "auto":
+            a0_use = lock["a0"] if lock["locked"] else _num(total, 0.0)
+            out = unit_info(s, total=a0_use)
+        else:
+            out = unit_info(s, total=None)
         out["dca_mode"] = "classic"
+        out["a0_locked"] = lock["locked"]
+        out["a0_quarter"] = lock["quarter"]
         return out
     snap = _sq40_snapshot(state, asof)
-    a0, base, unit = _sq40_unit(_num(total, 0.0), snap["n"])
+    a0_use = lock["a0"] if lock["locked"] else _num(total, 0.0)
+    a0, base, unit = _sq40_unit(a0_use, snap["n"])
     tiers = []
     for k, label in ((5, "p ≤ 5"), (3, "5 < p ≤ 10"), (2, "10 < p ≤ 15"), (1, "15 < p ≤ 20")):
         raw = unit * k
@@ -417,6 +466,8 @@ def effective_unit_info(state: dict, settings: dict | None, asof: str | None,
         "formula": "A0 × 0.4% ÷ √N × 12 / 52",
         "tiers": tiers,
         "dca_mode": "sq40",
+        "a0_locked": lock["locked"],
+        "a0_quarter": lock["quarter"],
         "sq40": dict(snap, a0=round(a0, 2), base_monthly=round(base, 2)),
     }
 
@@ -447,6 +498,7 @@ def default_state() -> dict:
         "sell_plans": {},
         "processed": {},
         "sq40": {},   # SQ40 当月锁定快照 {"month":"YYYY-MM","n":生效N,"n_raw":参与只数}
+        "a0_lock": {},  # A0 当季锁定快照 {"quarter":"YYYYQn","a0":总资产}
         "trades": [],
         "last_events": None,
     }
@@ -546,7 +598,8 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
             tw = BOND_FLOOR_WEIGHT
         row = {
             "bucket": b,
-            "label": BUCKET_LABELS[b],
+            "label": TOP_CHILD_LABELS.get(b, BUCKET_LABELS[b]),
+            "bucket_label": BUCKET_LABELS[b],
             "group": BUCKET_TO_TOP_GROUP[b],
             "group_label": TOP_GROUP_BY_ID[BUCKET_TO_TOP_GROUP[b]]["label"],
             "role": role,
@@ -563,11 +616,13 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
     groups: list[dict] = []
     for gmeta in TOP_GROUPS:
         gid = gmeta["group"]
-        children = [r for r in rows if r["group"] == gid]
+        by_bucket = {r["bucket"]: r for r in rows}
+        children = [by_bucket[b] for b in gmeta["children"]]
         g_amt = sum(bucket_amount[b] for b in gmeta["children"])
         g_w = (g_amt / total) if total > 0 else 0.0
         g_tw = gmeta["target_weight"]
         is_reference = bool(gmeta.get("reference"))
+        has_target = g_tw is not None and total > 0
         groups.append({
             "group": gid,
             "label": gmeta["label"],
@@ -576,10 +631,9 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
             "weight": g_w,
             "count": sum(bucket_count[b] for b in gmeta["children"]),
             "target_weight": g_tw,
-            "target_amount": None if is_reference else round(g_tw * total, 2),
-            "deviation_pp": ((g_w - g_tw) * 100.0) if total > 0 else None,
-            "diff_amount": (None if is_reference
-                            else (round(g_amt - g_tw * total, 2) if total > 0 else None)),
+            "target_amount": round(g_tw * total, 2) if has_target else None,
+            "deviation_pp": ((g_w - g_tw) * 100.0) if has_target else None,
+            "diff_amount": (round(g_amt - g_tw * total, 2) if has_target else None),
             "reference": is_reference,
             "children": children,
         })
@@ -1036,21 +1090,31 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
     _buy_trigger_or_sell_trigger_updates(state, market, quotes, events)
 
     hmap = {h["id"]: h for h in state["holdings"]}
-    # 本周 U 以同步开始时的总资产计一次（同一周内各计划同基数；买入后不复算造成顺序依赖）。
+    # 本周 U 以本季锁定的 A0 计（同一季内各计划同基数；买入后不复算造成顺序依赖）。
+    # A0 每季首个处理的周按同步开始时总资产锁定；同季净值/买卖变化不改基数。
     mode = dca_mode(settings)
     sq40_n = None
     sq40_base = None
     total_before = _num(compute_allocation(state, quotes).get("total"), 0.0)
-    trade_a0 = total_before
+    state.setdefault("a0_lock", {})
+    lock = {"quarter": "", "a0": 0.0, "locked": False}
+    if mode == "sq40" or a0_mode(settings) == "auto":
+        lock = _ensure_a0_lock(state, asof, total_before)
+    if a0_mode(settings) == "auto":
+        settings["initial_asset"] = round(_num(lock.get("a0"), 0.0), 2)
+    trade_a0 = _num(lock.get("a0"), 0.0) if lock.get("locked") else 0.0
     if mode == "sq40":
-        # SQ40：本月首个处理的周锁定 N（月中进出不立刻改基数）；A0 取本次同步开始时的总资产。
+        # SQ40：本月首个处理的周锁定 N（月中进出不立刻改基数）；A0 用当季锁定值。
         snap = _sq40_snapshot(state, asof)
         state["sq40"] = {"month": snap["month"], "n": snap["n"], "n_raw": snap["n_raw"]}
         sq40_n = snap["n"]
-        _, sq40_base, unit = _sq40_unit(total_before, sq40_n)
+        _, sq40_base, unit = _sq40_unit(trade_a0, sq40_n)
     else:
-        unit = unit_amount(settings, total=total_before)
-        trade_a0 = _num(unit_info(settings, total=total_before).get("a0"), 0.0)
+        if a0_mode(settings) == "auto":
+            unit = unit_amount(settings, total=trade_a0)
+        else:
+            unit = unit_amount(settings, total=None)
+            trade_a0 = _num(unit_info(settings, total=None).get("a0"), 0.0)
     processed = state["processed"]
 
     plan_list = list(state["plans"])
@@ -1159,6 +1223,8 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
                 "dca_mode": mode,
                 "sq40_n": sq40_n,
                 "a0": round(trade_a0, 2),
+                "a0_quarter": lock.get("quarter") or "",
+                "a0_locked": bool(lock.get("locked")),
                 "base_monthly": round(sq40_base, 2) if sq40_base is not None else None,
                 "unit": round(unit, 4),
                 "fund_code": h.get("code"),
@@ -1188,11 +1254,8 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
 
     if events:
         state["last_events"] = {"at": now_iso(), "asof": asof, "items": events}
-    # auto A0 = 当前总资产：同步结束后把最新总资产落盘，页面/下次同步沿用；
-    # fixed 模式不动 initial_asset。
-    if a0_mode(settings) == "auto":
-        settings["initial_asset"] = round(
-            _num(compute_allocation(state, quotes).get("total"), 0.0), 2)
+    # auto A0 = 当季锁定总资产（上面已写入 settings.initial_asset 作为兼容展示）；
+    # 不再在同步结束后用最新总资产覆盖，fixed 模式不动 initial_asset。
     return state, events
 
 
@@ -1392,8 +1455,8 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
             out.update({
                 "status": "wait_unit", "status_label": "待算每份基数",
                 "k": k, "raw_amount": 0.0, "amount": 0.0,
-                "message": (f"p={pv:.1f} ≤20：本周参考买 {k} 份；SQ40 的 A0 自动取当前总资产"
-                            f"（三桶全部持仓合计），但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出。"
+                "message": (f"p={pv:.1f} ≤20：本周参考买 {k} 份；SQ40 的 A0 每季度首个数据周按当时总资产锁定"
+                            f"（三桶全部持仓合计），但当前总资产为 0 或持仓缺少净值，暂未锁定 A0，每份金额暂时算不出。"
                             f"请检查持仓（净值是否缺失）。{tail}"),
             })
             return out
@@ -1405,7 +1468,7 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
         if auto:
             tail = "补全后下次同步会自动记账。" if out["has_plan"] else "补全后每份金额会自动算出。"
             out["message"] = (f"p={pv:.1f} ≤20：本周参考买 {k} 份；当前总资产为 0 或持仓缺少净值，"
-                              f"每份金额暂时算不出（A0 自动取当前总资产）。{tail}")
+                              f"每份金额暂时算不出（A0 每季度按当时总资产锁定）。{tail}")
         elif out["has_plan"]:
             out["message"] = (f"p={pv:.1f} ≤20：本周参考买 {k} 份；还没设置每份基数 U（A0 / 自定义 U），"
                               f"金额未算，本周暂不自动记账。去「更多」设置后从下一数据周生效。")
@@ -1581,12 +1644,12 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         if dca_mode(state.get("settings")) == "sq40":
             out["week_label"] = "待算每份基数"
             out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
-                              f"但 SQ40 的 A0 自动取当前总资产，当前总资产为 0 或持仓缺少净值，"
+                              f"但 SQ40 的 A0 每季度按当时总资产锁定，当前总资产为 0 或持仓缺少净值，暂未锁定 A0，"
                               f"每份金额暂时算不出，不会自动记账。请检查持仓（净值是否缺失）后下次同步会自动检查。")
         elif auto:
             out["week_label"] = "待算每份基数"
             out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
-                              f"但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出（A0 自动取当前总资产），"
+                              f"但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出（A0 每季度按当时总资产锁定），"
                               f"补全后下次同步会自动检查。")
         else:
             out["week_label"] = "待设每份基数"
@@ -1639,11 +1702,11 @@ def build_view(state: dict, market: dict, quotes: dict | None,
         warnings.append(f"有 {len(unbound)} 条「弹药·已投指数」持仓未绑定跟踪指数，已跳过买卖信号；可在「持仓」页点「识别未绑定」。")
     if unit <= 0:
         if uinfo.get("dca_mode") == "sq40":
-            warnings.append("SQ40 的 A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，暂未算出每份金额 U。请检查持仓。")
+            warnings.append("SQ40 的 A0 每季度按当时总资产锁定，但当前总资产为 0 或持仓缺少净值，暂未锁定 A0、算不出每份金额 U。请检查持仓。")
         elif a0_mode(settings) == "fixed":
             warnings.append("还没设置每份基数 U（到「更多」填固定的总资产 A0，或自定义 U），金额暂时无法换算。")
         else:
-            warnings.append("A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，暂未算出每份金额 U。")
+            warnings.append("A0 每季度按当时总资产锁定，但当前总资产为 0 或持仓缺少净值，暂未锁定 A0、算不出每份金额 U。请检查持仓。")
     if uinfo.get("dca_mode") == "sq40":
         sqraw = int(_num((uinfo.get("sq40") or {}).get("n_raw"), 0))
         if sqraw < SQ40_N_MIN:
@@ -1714,6 +1777,7 @@ def build_view(state: dict, market: dict, quotes: dict | None,
         "last_events": state.get("last_events"),
         "buckets": [
             {"bucket": b, "label": BUCKET_LABELS[b], "role": BUCKET_ROLES[b],
+             "child_label": TOP_CHILD_LABELS.get(b, BUCKET_LABELS[b]),
              "group": BUCKET_TO_TOP_GROUP[b], "group_label": TOP_GROUP_BY_ID[BUCKET_TO_TOP_GROUP[b]]["label"]}
             for b in BUCKETS
         ],

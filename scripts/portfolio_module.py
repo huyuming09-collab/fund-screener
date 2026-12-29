@@ -84,6 +84,8 @@ def _fix_state(st: dict) -> dict:
     for k in ("sell_plans", "processed"):
         if not isinstance(st.get(k), dict):
             st[k] = {}
+    if not isinstance(st.get("a0_lock"), dict):
+        st["a0_lock"] = {}
     return st
 
 

@@ -123,14 +123,19 @@ def _fixture():
     sq40 = {"state": sq_state, "view": pa.build_view(sq_state, market, quotes, today=ASOF)}
 
     sq_wait_state = copy.deepcopy(sq_state)
-    # A0=当前总资产：把全部持仓市值归零来触发“待算每份基数”
+# SQ40 未锁定：本季无锁定值时按当前总资产预览；把全部持仓市值归零触发“待算每份基数”
     for h in sq_wait_state["holdings"]:
         if h["kind"] == "cash":
             h["amount"] = 0.0
         else:
             h["shares"] = 0.0
     sq40wait = {"state": sq_wait_state, "view": pa.build_view(sq_wait_state, market, quotes, today=ASOF)}
-    return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait}
+    # 已锁定夹具：当季 A0 锁定为 5450（SQ40 夹具总资产），季内即使总资产变化也不改写
+    sq_locked_state = copy.deepcopy(sq_state)
+    sq_locked_state["a0_lock"] = {"quarter": "2026Q4", "a0": 5450.0}
+    sq_locked_state["settings"]["initial_asset"] = 5450.0
+    sq40locked = {"state": sq_locked_state, "view": pa.build_view(sq_locked_state, market, quotes, today=ASOF)}
+    return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait, "sq40locked": sq40locked}
 
 
 def test_portfolio_frontend_smoke(tmp_path):
