@@ -57,6 +57,10 @@ def base_unit_frac(name, n):
     if name == "SQ50":
         # 总基数 = 0.5%×sqrt(N)，每只每份 = 0.5%/sqrt(N)
         return 0.005 / math.sqrt(n)
+    if name == "SQ30":
+        return 0.003 / math.sqrt(n)
+    if name == "SQ35":
+        return 0.0035 / math.sqrt(n)
     if name == "P075":
         return 0.005 * (3.0 / n) ** 0.75
     if name == "F125":
@@ -100,6 +104,7 @@ def main():
     ap.add_argument("--cases", default=",".join(CASES))
     ap.add_argument("--out", default=str(ROOT / "docs" / "flex_ammo_count_base_probe_result.json"))
     ap.add_argument("--robust", action="store_true")
+    ap.add_argument("--floor", type=float, default=0.10)
     args = ap.parse_args()
     ns = [int(x) for x in args.ns.split(",")]
     case_names = [x for x in args.cases.split(",") if x]
@@ -129,7 +134,7 @@ def main():
         # 内核的 N 参数是「高估定卖分几周卖完」，不是计划指数只数；固定 6 周。
         # 计划只数只由 pool 的长度决定（影响参与定投的代码数与每只基数）。
         return bt.run_ammo_cash({c: cs[c] for c in pool}, {c: cl[c] for c in pool}, grid,
-                                d_ret, bond, N=bt.N_SELL, unit=unit, monthly_add=0.0, floor=0.10)
+                                d_ret, bond, N=bt.N_SELL, unit=unit, monthly_add=0.0, floor=args.floor)
 
     def eval_case(name, N, pools):
         rows, stat_list = [], []
@@ -154,7 +159,7 @@ def main():
         return res
 
     out = {"meta": {"window": [str(grid[0].date()), str(grid[-1].date())], "weeks": int(len(grid)),
-                    "n_pools": args.pools, "monthly_add": 0.0, "floor": 0.10,
+                    "n_pools": args.pools, "monthly_add": 0.0, "floor": args.floor,
                     "seed": MAIN_SEED, "troughs": td,
                     "cases": list(case_names), "ns": ns}, "main": {}}
     print(f"== N={ns} pools={args.pools} cases={case_names} ==", flush=True)
