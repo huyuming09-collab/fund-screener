@@ -92,6 +92,7 @@ def _fixture():
     }
     st = pa.default_state()
     st["settings"]["a0_mode"] = "fixed"
+    st["settings"]["dca_mode"] = "classic"   # 旧页面行为用 classic 夹具覆盖；新默认 SQ40 见下方夹具
     st["settings"]["initial_asset"] = 100000.0
     st["holdings"] = holdings
     st["plans"] = plans
@@ -117,11 +118,17 @@ def _fixture():
         sq_state["plans"].append(_plan(f"p{i}", hid, idx))
         quotes[code] = _quote(code, ASOF, 1.0)
     sq_state["settings"]["dca_mode"] = "sq40"
-    sq_state["settings"]["sq40_a0"] = 56993.0
+    sq_state["settings"]["a0_mode"] = "auto"
+    sq_state["settings"]["sq40_a0"] = 56993.0  # 旧字段，应被忽略
     sq40 = {"state": sq_state, "view": pa.build_view(sq_state, market, quotes, today=ASOF)}
 
     sq_wait_state = copy.deepcopy(sq_state)
-    sq_wait_state["settings"]["sq40_a0"] = 0.0
+    # A0=当前总资产：把全部持仓市值归零来触发“待算每份基数”
+    for h in sq_wait_state["holdings"]:
+        if h["kind"] == "cash":
+            h["amount"] = 0.0
+        else:
+            h["shares"] = 0.0
     sq40wait = {"state": sq_wait_state, "view": pa.build_view(sq_wait_state, market, quotes, today=ASOF)}
     return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait}
 

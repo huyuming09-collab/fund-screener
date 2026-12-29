@@ -81,18 +81,35 @@ const tabs = html.match(/<nav class="tabs"[\s\S]*?<\/nav>/);
 chk('顶部只保留 3 个页签', tabs && (tabs[0].match(/class="tab(?: active)?"/g) || []).length === 3);
 chk('主区只有 3 个顶层 pane', (html.match(/<section class="pane/g) || []).length === 3);
 const mainSettings = htmlOf('secSettings');
-chk('经典夹具设置仍默认 classic 且保留原 U 输入', mainSettings.includes('id="setDcaMode"') && mainSettings.includes('value="classic" selected') && mainSettings.includes('id="setU"'));
+chk('旧版 classic 夹具显示兼容提示并保留原 U 输入',
+  mainSettings.includes('旧版 classic 口径') && mainSettings.includes('id="setU"')
+  && !mainSettings.includes('id="setDcaMode"') && !mainSettings.includes('id="setSq40A0"'));
 const overview = htmlOf('secOverview');
-chk('总览显示「权益类（按桶）」', overview.includes('权益类（按桶）'));
+chk('总览 hero 用三顶桶卡片并带组锚点',
+  overview.includes('href="#group-dividend_lowvol"') && overview.includes('href="#group-bond"')
+  && overview.includes('href="#group-flow"') && overview.includes('目标 30%')
+  && overview.includes('底线 10%') && overview.includes('参考 60% · 不参与再平衡'));
+chk('总览三顶桶显示权重与偏离/缺口',
+  overview.includes('低配 ¥1,413') && overview.includes('距底线还差 ¥441') && overview.includes('较参考 +34.3pp'));
 chk('总览注明按桶口径与模拟记账', overview.includes('按桶归类，未穿透基金持仓') && overview.includes('不会向基金公司下单'));
 chk('季度再平衡改为紧凑卡片', overview.includes('rb-card') && overview.includes('本季不再提醒'));
 chk('再平衡摘要说明缺口与可用资金', overview.includes('需补') && overview.includes('可用弹药'));
 
 const weekHoldings = htmlOf('secWeekHoldings');
-chk('本周显示仓位一览', weekHoldings.includes('仓位一览') && weekHoldings.includes('bgrid'));
+chk('本周显示仓位一览', weekHoldings.includes('仓位一览') && weekHoldings.includes('alloc-grid'));
+chk('仓位一览按三顶桶分组并带组锚点',
+  weekHoldings.includes('id="group-dividend_lowvol"') && weekHoldings.includes('id="group-bond"')
+  && weekHoldings.includes('id="group-flow"') && weekHoldings.includes('红利低波')
+  && weekHoldings.includes('债券底仓') && weekHoldings.includes('流动仓位'));
+chk('流动仓位为参考桶（不计目标），债券只补不卖，子桶显示目标',
+  weekHoldings.includes('参考 60% · 不参与再平衡') && weekHoldings.includes('流动仓位明细 · 不计目标')
+  && weekHoldings.includes('底线 10% · 只补不卖') && weekHoldings.includes('目标 20%') && weekHoldings.includes('目标 5%'));
 chk('仓位一览空桶也显示', weekHoldings.includes('国证价值100') && weekHoldings.includes('自由现金流'));
 
 const holdings = htmlOf('secHoldings');
+chk('持仓页按三顶桶分组（3 个组头 + 组目标说明）',
+  (holdings.match(/hold-group-head/g) || []).length === 3 && holdings.includes('hold-group-goal')
+  && holdings.includes('红利低波') && holdings.includes('债券底仓') && holdings.includes('流动仓位'));
 chk('持仓显示净值日期', holdings.includes('净值 1.0000（2026-12-25）') || holdings.includes('净值 1.0000（2020-01-01）'));
 chk('陈旧净值有提醒', holdings.includes('净值较旧'));
 chk('持仓改为卡片式并提供快速修改', holdings.includes('hold-list') && holdings.includes('改份额') && holdings.includes('holding-quick-edit'));
@@ -155,33 +172,42 @@ chk('未设 A0 信号显示待设基数而非买入', waitSignals.includes('待�
 const waitPlans = htmlOf('secPlans');
 chk('未设 A0 计划显示金额未算', waitPlans.includes('待设每份基数') && waitPlans.includes('金额未算') && !waitPlans.includes('¥0.00'));
 
-// 3) SQ40（按参与只数 N 定每只基数）：规则行、设置卡片与预览可见；默认 classic 不受影响
+// 3) SQ40（默认；A0=当前总资产）：规则行、只读设置卡片、预览与三顶桶渲染
 renderFixture('sq40');
 const sqPlans = htmlOf('secPlans');
 const sqSettings = htmlOf('secSettings');
+const sqOverview = htmlOf('secOverview');
+const sqWeek = htmlOf('secWeekHoldings');
+const sqHoldings = htmlOf('secHoldings');
 chk('SQ40 计划规则行显示 N/每只基数与十元取整口径',
-  sqPlans.includes('SQ40 · 每只每份 U') && sqPlans.includes('参与 5 只（N=5，每月首周锁定）')
-  && sqPlans.includes('每只每月 1 份基数') && sqPlans.includes('0.4%×A0÷√N'));
-chk('SQ40 设置卡片暴露规则选择与固定基准 A0 输入',
-  sqSettings.includes('id="setDcaMode"') && sqSettings.includes('value="sq40" selected')
-  && sqSettings.includes('id="setSq40A0"') && sqSettings.includes('value="56993"')
-  && sqSettings.includes('id="setPreviewSq40"'));
-chk('SQ40 预览按 N=5 与固定 A0 计算基数、周每份 U 与档位',
-  sqSettings.includes('N=5（参与 5 只') && sqSettings.includes('每只每月 1 份基数 ¥101.95')
-  && sqSettings.includes('周每份 U ¥23.53') && sqSettings.includes('5 份 ¥120') && sqSettings.includes('1 份 ¥20'));
+  sqPlans.includes('SQ40 · 每只每份 U ¥2.25') && sqPlans.includes('参与 5 只（N=5，每月首周锁定）')
+  && sqPlans.includes('每只每月 1 份基数 ¥9.75') && sqPlans.includes('0.4%×总资产÷√N，总资产自动取'));
+chk('SQ40 设置卡片只读展示新规则，不再有模式切换与固定 A0 输入',
+  !sqSettings.includes('id="setDcaMode"') && !sqSettings.includes('id="setSq40A0"')
+  && sqSettings.includes('按参与只数 N 定每只基数') && sqSettings.includes('id="setPreviewSq40"')
+  && sqSettings.includes('每次同步开始时的总资产'));
+chk('SQ40 预览按当前总资产 A0=5450、N=5 计算月基数/周 U/十元档位',
+  sqSettings.includes('A0 = ¥5,450（当前总资产，自动取）') && sqSettings.includes('N=5（参与 5 只')
+  && sqSettings.includes('每只每月 1 份基数 ¥9.75') && sqSettings.includes('周每份 U ¥2.25')
+  && sqSettings.includes('5 份 ¥10') && sqSettings.includes('1 份 ¥0'));
 chk('SQ40 计划本周金额来自 10 元取整档位而不是 0 元',
-  sqPlans.includes('¥70') || sqPlans.includes('¥30') || sqPlans.includes('¥50') || sqPlans.includes('¥120'));
+  sqPlans.includes('5 份 · ¥10') && sqPlans.includes('3 份 · ¥10'));
+chk('SQ40 总览/仓位/持仓沿用三顶桶结构与偏离展示',
+  sqOverview.includes('较参考 +34.3pp') && sqOverview.includes('低配 ¥1,425') && sqOverview.includes('距底线还差 ¥445')
+  && sqWeek.includes('流动仓位明细 · 不计目标') && sqWeek.includes('id="group-flow"')
+  && (sqHoldings.match(/hold-group-head/g) || []).length === 3);
 
-// 4) SQ40 未设固定 A0：必须等待而非显示 0 元可买
+// 4) SQ40 当前总资产为 0：必须等待而非显示 0 元可买
 renderFixture('sq40wait');
 const sqWaitOverview = htmlOf('secOverview');
 const sqWaitSignals = htmlOf('secSignals');
 const sqWaitPlans = htmlOf('secPlans');
-chk('SQ40 未设 A0 总览给出去填固定 A0 的入口',
-  sqWaitOverview.includes('SQ40 已开启，还没设置固定基准 A0') && sqWaitOverview.includes('去填固定 A0'));
-chk('SQ40 未设 A0 信号显示待设固定基准 A0 而非可买金额',
-  sqWaitSignals.includes('待设固定基准 A0') && !sqWaitSignals.includes('本周参考买 0 份'));
-chk('SQ40 未设 A0 计划显示待设固定基准 A0 且不出现 0 元金额',
-  sqWaitPlans.includes('待设固定基准 A0') && !sqWaitPlans.includes('¥0.00'));
+chk('SQ40 总资产为 0 时总览提示 A0 自动取当前总资产并给出检查持仓入口',
+  sqWaitOverview.includes('SQ40 的 A0 自动取当前总资产') && sqWaitOverview.includes('请检查持仓')
+  && sqWaitOverview.includes('检查持仓'));
+chk('SQ40 待算基数信号显示待算每份基数而非可买金额',
+  sqWaitSignals.includes('待算每份基数') && !sqWaitSignals.includes('本周参考买 0 份'));
+chk('SQ40 待算基数计划显示待算每份基数且不出现 0 元金额',
+  sqWaitPlans.includes('待算每份基数') && sqWaitPlans.includes('金额未算') && !sqWaitPlans.includes('¥0.00'));
 
 console.log('SMOKE PASS: ' + checks + ' checks');

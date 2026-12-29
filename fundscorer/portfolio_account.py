@@ -2,16 +2,16 @@
 """持仓与定投参考模块 · 核心计算（纯逻辑，不做文件/网络 I/O）。
 
 用户 2026-12-25 定档（全部来自用户口述，未经回测的新规则单独标注）：
-- 固定仓：红利低波 20%、自由现金流 5%、国证价值100 5% —— 季度再平衡；
-  债券底仓 10% —— 只保下限、只补不卖（低于 10% 从弹药补，高于不卖）。
-- 其余 60% 为弹药仓（灵活仓，不做比例平衡）：包含 弹药·已投指数、弹药·主动权益、
-  弹药·债券基金；**没有独立现金仓**——弹药就是放在债券基金和股票基金里的钱；
-  主动基金算「弹药仓已用」的权益。
+- 页面总览分三桶（各桶再列二级明细）：红利低波 30%（红利低波100 20%、自由现金流 5%、
+  国证价值100 5%，季度再平衡）；债券底仓 10%（只保下限、只补不卖）；流动仓位 60%
+  （参考比例，不做强制平衡，含 弹药·已投指数、弹药·主动权益、弹药·债券基金）。
+  **没有独立现金仓**——弹药就是放在债券基金和股票基金里的钱；主动基金算「弹药仓已用」的权益。
 - 弹药·已投指数基金沿用 docs/45 回测规则：
   p<=5/10/15/20 → 本周买 5/3/2/1 份；p>=80 首次记该指数当前市值 S，
   之后每周卖 S/6 共 6 周；跌破 80 暂停、不重置；再次触发买入则卖出计划清零。
-- 1 份 U = A0 × 0.5% × 12 / 52（A0 默认自动取当前总资产，每次同步更新；
-  也可改为固定 A0 或自定义 U）；
+- SQ40 为页面默认/实际使用的规则：每只每月 1 份基数 b = 0.4% × A0 ÷ √N，周每份
+  U = b × 12 / 52；A0 = 当前总资产（每次同步更新，不手填），N 为参与指数只数（3–8，月锁）；
+- classic 旧公式（U = A0 × 0.5% × 12 / 52，可固定 A0/自定义 U）仅保留兼容旧备份与测试；
   每周金额四舍五入到 10 元（10 元一档）。
 - 固定仓（红利低波/自由现金流/国证价值100）不需要估值数据也能执行；
   同一大类别只保留 1 只基金。
@@ -35,7 +35,7 @@ BUCKETS = ("bond", "dividend", "fcf", "value100", "ammo_index", "ammo_active", "
 
 BUCKET_LABELS = {
     "bond": "债券底仓",
-    "dividend": "红利低波",
+    "dividend": "红利低波100",
     "fcf": "自由现金流",
     "value100": "国证价值100",
     "ammo_index": "弹药·已投指数",
@@ -57,6 +57,19 @@ FIXED_REBALANCE_WEIGHTS = {"dividend": 0.20, "fcf": 0.05, "value100": 0.05}
 BOND_FLOOR_WEIGHT = 0.10
 AMMO_REFERENCE_WEIGHT = 0.60
 FIXED_TOTAL_WEIGHT = 0.40
+
+# 页面顶层三桶（只用于展示/汇总，不改变 holdings.bucket 的 7 个内部代码与买卖规则）
+TOP_GROUPS = (
+    {"group": "dividend_lowvol", "label": "红利低波", "role": "target",
+     "target_weight": 0.30, "children": ("dividend", "fcf", "value100")},
+    {"group": "bond", "label": "债券底仓", "role": "floor",
+     "target_weight": BOND_FLOOR_WEIGHT, "children": ("bond",)},
+    {"group": "flow", "label": "流动仓位", "role": "flex",
+     "target_weight": AMMO_REFERENCE_WEIGHT,
+     "children": ("ammo_index", "ammo_active", "ammo_cash"), "reference": True},
+)
+TOP_GROUP_BY_ID = {g["group"]: g for g in TOP_GROUPS}
+BUCKET_TO_TOP_GROUP = {b: g["group"] for g in TOP_GROUPS for b in g["children"]}
 
 UNIT_RATIO_PER_YEAR = 0.005          # 每份 = A0 × 0.5% / 年
 WEEKS_PER_YEAR = 52
@@ -319,8 +332,8 @@ def dca_amount(k: int, unit: float) -> dict:
 # --------------------------------------------------------------------------- SQ40：按参与只数 N 定基数
 
 def dca_mode(settings: dict | None) -> str:
-    """定投基数规则：classic（现行 U，默认）或 sq40（按参与只数 N 定每只每份基数）。"""
-    return "sq40" if (settings or {}).get("dca_mode") == "sq40" else "classic"
+    """定投基数规则：sq40（默认；按参与只数 N 定每份基数）或 classic（仅旧备份兼容）。"""
+    return "classic" if (settings or {}).get("dca_mode") == "classic" else "sq40"
 
 
 def _sq40_participants(state: dict, asof: str | None = None) -> tuple[int, int]:
@@ -367,12 +380,12 @@ def _sq40_snapshot(state: dict, asof: str | None) -> dict:
     return {"month": month, "n": n_eff, "n_raw": n_raw, "locked": False}
 
 
-def _sq40_unit(settings: dict, n_eff: int) -> tuple[float, float, float]:
+def _sq40_unit(a0: float, n_eff: int) -> tuple[float, float, float]:
     """SQ40：每只每月 1 份基数 b = 0.4%×A0÷√N，周每份 U = b×12/52。
 
-    返回 (a0, 月基数 b, 周每份 U)。A0 固定取 settings.sq40_a0，不受 auto 总资产影响。
+    返回 (a0, 月基数 b, 周每份 U)。A0 为传入的当前账户总资产；不大于 0 时返回全 0。
     """
-    a0 = _num((settings or {}).get("sq40_a0"), 0.0)
+    a0 = _num(a0, 0.0)
     if a0 <= 0:
         return 0.0, 0.0, 0.0
     n = max(SQ40_N_MIN, min(SQ40_N_MAX, int(n_eff)))
@@ -382,21 +395,21 @@ def _sq40_unit(settings: dict, n_eff: int) -> tuple[float, float, float]:
 
 def effective_unit_info(state: dict, settings: dict | None, asof: str | None,
                         total: float | None = None) -> dict:
-    """页面/记账共用的本周每份金额口径（classic 原样；sq40 用当月锁定的 N 与固定 A0）。"""
+    """页面/记账共用的本周每份金额口径（classic 原样；sq40 用当月锁定的 N 与当前总资产 A0）。"""
     s = settings or {}
     if dca_mode(s) != "sq40":
         out = unit_info(s, total=total)
         out["dca_mode"] = "classic"
         return out
     snap = _sq40_snapshot(state, asof)
-    a0, base, unit = _sq40_unit(s, snap["n"])
+    a0, base, unit = _sq40_unit(_num(total, 0.0), snap["n"])
     tiers = []
     for k, label in ((5, "p ≤ 5"), (3, "5 < p ≤ 10"), (2, "10 < p ≤ 15"), (1, "15 < p ≤ 20")):
         raw = unit * k
         tiers.append({"k": k, "label": label, "raw": round(raw, 2), "amount": dca_round(raw)})
     return {
         "a0": a0,
-        "a0_mode": "fixed",
+        "a0_mode": "auto",
         "unit": round(unit, 4),
         "unit_display": round(unit, 2),
         "source": "sq40",
@@ -415,8 +428,8 @@ def default_settings() -> dict:
         "initial_asset": 0.0,
         "a0_mode": "auto",
         "unit_override": None,
-        "dca_mode": "classic",   # classic=现行 U（默认）；sq40=按参与只数 N 定基数
-        "sq40_a0": 0.0,          # SQ40 固定基准 A0（启用时填/冻结，不随 auto 总资产变）
+        "dca_mode": "sq40",      # sq40=默认（按参与只数 N 定基数）；classic=仅旧备份兼容
+        "sq40_a0": 0.0,          # 已废弃：仅为旧备份兼容保留，不再作为 SQ40 的金额来源
         "quarter_done": "",
         "sell_proceeds_holding_id": None,
         "nav_ttl_hours": 3,
@@ -494,6 +507,7 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
         val = holding_value(h, quotes)
         q = None if is_cash_holding(h) else (quotes or {}).get(str(h.get("code") or ""))
         nd, nav = _latest_nav(q)
+        gid = BUCKET_TO_TOP_GROUP[b]
         hv = {
             "id": h.get("id"),
             "kind": "cash" if is_cash_holding(h) else "fund",
@@ -501,6 +515,8 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
             "name": h.get("name") or h.get("code") or "未命名",
             "bucket": b,
             "bucket_label": BUCKET_LABELS.get(b, b),
+            "group": gid,
+            "group_label": TOP_GROUP_BY_ID[gid]["label"],
             "index_code": h.get("index_code"),
             "shares": h.get("shares") if not is_cash_holding(h) else None,
             "amount": h.get("amount") if is_cash_holding(h) else None,
@@ -531,6 +547,8 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
         row = {
             "bucket": b,
             "label": BUCKET_LABELS[b],
+            "group": BUCKET_TO_TOP_GROUP[b],
+            "group_label": TOP_GROUP_BY_ID[BUCKET_TO_TOP_GROUP[b]]["label"],
             "role": role,
             "amount": round(amt, 2),
             "weight": w,
@@ -541,6 +559,30 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
             "diff_amount": round(amt - tw * total, 2) if (tw is not None and total > 0) else None,
         }
         rows.append(row)
+
+    groups: list[dict] = []
+    for gmeta in TOP_GROUPS:
+        gid = gmeta["group"]
+        children = [r for r in rows if r["group"] == gid]
+        g_amt = sum(bucket_amount[b] for b in gmeta["children"])
+        g_w = (g_amt / total) if total > 0 else 0.0
+        g_tw = gmeta["target_weight"]
+        is_reference = bool(gmeta.get("reference"))
+        groups.append({
+            "group": gid,
+            "label": gmeta["label"],
+            "role": gmeta["role"],
+            "amount": round(g_amt, 2),
+            "weight": g_w,
+            "count": sum(bucket_count[b] for b in gmeta["children"]),
+            "target_weight": g_tw,
+            "target_amount": None if is_reference else round(g_tw * total, 2),
+            "deviation_pp": ((g_w - g_tw) * 100.0) if total > 0 else None,
+            "diff_amount": (None if is_reference
+                            else (round(g_amt - g_tw * total, 2) if total > 0 else None)),
+            "reference": is_reference,
+            "children": children,
+        })
 
     fixed_amt = sum(bucket_amount[b] for b in ("bond", "dividend", "fcf", "value100"))
     ammo_amount = sum(bucket_amount[b] for b in ("ammo_index", "ammo_active", "ammo_cash"))
@@ -570,6 +612,7 @@ def compute_allocation(state: dict, quotes: dict | None) -> dict:
         "holdings": views,
         "missing": missing,
         "rows": rows,
+        "groups": groups,
         "ammo": ammo_row,
         "fixed_amount": round(fixed_amt, 2),
         "fixed_weight": (fixed_amt / total) if total > 0 else 0.0,
@@ -987,6 +1030,8 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
     state.setdefault("settings", default_settings())
     settings = state["settings"]
     settings.setdefault("a0_mode", "auto")
+    if settings.get("dca_mode") not in ("classic", "sq40"):
+        settings["dca_mode"] = "sq40"   # 缺失/旧值：落盘为默认 SQ40
 
     _buy_trigger_or_sell_trigger_updates(state, market, quotes, events)
 
@@ -994,15 +1039,18 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
     # 本周 U 以同步开始时的总资产计一次（同一周内各计划同基数；买入后不复算造成顺序依赖）。
     mode = dca_mode(settings)
     sq40_n = None
+    sq40_base = None
+    total_before = _num(compute_allocation(state, quotes).get("total"), 0.0)
+    trade_a0 = total_before
     if mode == "sq40":
-        # SQ40：本月首个处理的周锁定 N（月中进出不立刻改基数）；A0 固定不随总资产变。
+        # SQ40：本月首个处理的周锁定 N（月中进出不立刻改基数）；A0 取本次同步开始时的总资产。
         snap = _sq40_snapshot(state, asof)
         state["sq40"] = {"month": snap["month"], "n": snap["n"], "n_raw": snap["n_raw"]}
         sq40_n = snap["n"]
-        _, _, unit = _sq40_unit(settings, sq40_n)
+        _, sq40_base, unit = _sq40_unit(total_before, sq40_n)
     else:
-        total_before = compute_allocation(state, quotes).get("total", 0.0)
         unit = unit_amount(settings, total=total_before)
+        trade_a0 = _num(unit_info(settings, total=total_before).get("a0"), 0.0)
     processed = state["processed"]
 
     plan_list = list(state["plans"])
@@ -1110,6 +1158,9 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
                 "partial": partial,
                 "dca_mode": mode,
                 "sq40_n": sq40_n,
+                "a0": round(trade_a0, 2),
+                "base_monthly": round(sq40_base, 2) if sq40_base is not None else None,
+                "unit": round(unit, 4),
                 "fund_code": h.get("code"),
                 "fund_name": h.get("name"),
             },
@@ -1337,12 +1388,13 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
     if unit <= 0 and pv <= 20.0:
         k = buy_tier(pv)
         if dca_mode(state.get("settings")) == "sq40":
+            tail = "补全后下次同步会自动记账。" if out["has_plan"] else "补全后每份金额会自动算出。"
             out.update({
-                "status": "wait_unit", "status_label": "待设固定基准 A0",
+                "status": "wait_unit", "status_label": "待算每份基数",
                 "k": k, "raw_amount": 0.0, "amount": 0.0,
-                "message": (f"p={pv:.1f} ≤20：本周参考买 {k} 份；SQ40 已开启但还没设置固定基准 A0"
-                            f"（0.4%×A0÷√N），每只每份基数算不出，本周暂不自动记账。"
-                            f"去「更多」填写固定基准 A0 后从下一数据周生效。"),
+                "message": (f"p={pv:.1f} ≤20：本周参考买 {k} 份；SQ40 的 A0 自动取当前总资产"
+                            f"（三桶全部持仓合计），但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出。"
+                            f"请检查持仓（净值是否缺失）。{tail}"),
             })
             return out
         auto = a0_mode(state.get("settings")) == "auto"
@@ -1527,10 +1579,10 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         auto = a0_mode(state.get("settings")) == "auto"
         out["week_status"] = "wait_unit"
         if dca_mode(state.get("settings")) == "sq40":
-            out["week_label"] = "待设固定基准 A0"
+            out["week_label"] = "待算每份基数"
             out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
-                              f"但 SQ40 还未设置固定基准 A0（0.4%×A0÷√N），每只每份金额算不出，"
-                              f"不会自动记账。去「更多」填写固定基准 A0 后从下一数据周生效。")
+                              f"但 SQ40 的 A0 自动取当前总资产，当前总资产为 0 或持仓缺少净值，"
+                              f"每份金额暂时算不出，不会自动记账。请检查持仓（净值是否缺失）后下次同步会自动检查。")
         elif auto:
             out["week_label"] = "待算每份基数"
             out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
@@ -1564,7 +1616,8 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     market = market or {"asof": "", "indices": {}, "generated_at": ""}
     asof = market.get("asof") or ""
     indices = market.get("indices") or {}
-    settings = state.get("settings") or default_settings()
+    settings = default_settings()
+    settings.update(state.get("settings") or {})
     allocation = compute_allocation(state, quotes)
     uinfo = effective_unit_info(state, settings, asof, total=allocation.get("total"))
     unit = float(uinfo["unit"])
@@ -1586,7 +1639,7 @@ def build_view(state: dict, market: dict, quotes: dict | None,
         warnings.append(f"有 {len(unbound)} 条「弹药·已投指数」持仓未绑定跟踪指数，已跳过买卖信号；可在「持仓」页点「识别未绑定」。")
     if unit <= 0:
         if uinfo.get("dca_mode") == "sq40":
-            warnings.append("SQ40 已开启，但还没设置固定基准 A0（到「更多」填固定基准 A0），每只每份金额暂时算不出。")
+            warnings.append("SQ40 的 A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，暂未算出每份金额 U。请检查持仓。")
         elif a0_mode(settings) == "fixed":
             warnings.append("还没设置每份基数 U（到「更多」填固定的总资产 A0，或自定义 U），金额暂时无法换算。")
         else:
@@ -1659,7 +1712,11 @@ def build_view(state: dict, market: dict, quotes: dict | None,
         "trades": trades,
         "sell_plans": state.get("sell_plans") or {},
         "last_events": state.get("last_events"),
-        "buckets": [{"bucket": b, "label": BUCKET_LABELS[b], "role": BUCKET_ROLES[b]} for b in BUCKETS],
+        "buckets": [
+            {"bucket": b, "label": BUCKET_LABELS[b], "role": BUCKET_ROLES[b],
+             "group": BUCKET_TO_TOP_GROUP[b], "group_label": TOP_GROUP_BY_ID[BUCKET_TO_TOP_GROUP[b]]["label"]}
+            for b in BUCKETS
+        ],
         "settings": settings,
     }
 
@@ -1806,21 +1863,12 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
                 else:
                     old["unit_override"] = round(v, 4)
         if "dca_mode" in new:
-            dm = str(new.get("dca_mode") or "classic")
+            dm = str(new.get("dca_mode") or "sq40")
             if dm not in ("classic", "sq40"):
                 errs.append("定投基数规则只能是 classic（现行）或 sq40（按参与只数 N 定基数）")
             else:
                 old["dca_mode"] = dm
-        if "sq40_a0" in new:
-            raw_sq = new.get("sq40_a0")
-            if raw_sq is None or str(raw_sq).strip() == "":
-                old["sq40_a0"] = 0.0
-            else:
-                v = _num(raw_sq, -1.0)
-                if v < 0:
-                    errs.append("SQ40 固定基准 A0 不能为负")
-                else:
-                    old["sq40_a0"] = round(v, 2)
+        # sq40_a0 已废弃：旧备份里的值仅保留加载兼容，不再读取、校验或作为 SQ40 金额来源。
         if "quarter_done" in new:
             old["quarter_done"] = str(new.get("quarter_done") or "")[:16]
         if "sell_proceeds_holding_id" in new:
@@ -1829,18 +1877,6 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
         if "nav_ttl_hours" in new:
             ttl = _num(new.get("nav_ttl_hours"), 3.0)
             old["nav_ttl_hours"] = min(24.0, max(0.25, ttl))
-
-    # SQ40 启用必须有固定基准 A0：老设置里已有 initial_asset 时作为首次启用兜底（仅未显式传 sq40_a0）。
-    if dca_mode(st["settings"]) == "sq40":
-        sqa0 = _num(st["settings"].get("sq40_a0"), 0.0)
-        if sqa0 <= 0:
-            body = payload.get("settings") if isinstance(payload.get("settings"), dict) else {}
-            explicit = "sq40_a0" in body
-            init = _num(st["settings"].get("initial_asset"), 0.0)
-            if not explicit and init > 0:
-                st["settings"]["sq40_a0"] = round(init, 2)
-            else:
-                errs.append("启用 SQ40 需要先填写固定的基准 A0（sq40_a0 必须大于 0）")
 
     if "holdings" in payload:
         holdings, herrs = _clean_holdings(payload.get("holdings") or [])

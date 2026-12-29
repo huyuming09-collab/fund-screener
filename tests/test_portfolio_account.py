@@ -49,6 +49,7 @@ def cash_h(hid, name, bucket, amount):
 def mk_state(holdings, plans=None, *, a0=100000.0, **settings):
     s = pa.default_state()
     s["settings"]["a0_mode"] = "fixed"   # 旧测试沿用固定 A0 口径；auto 行为单独测试
+    s["settings"]["dca_mode"] = "classic"  # 旧用例都是 classic 口径；SQ40 用例显式传入
     s["settings"]["initial_asset"] = a0
     s["settings"].update(settings)
     s["holdings"] = holdings
@@ -216,6 +217,26 @@ def test_allocation_and_rebalance_plan():
     assert alloc["ammo"]["components"] == {"index": 10000.0, "active": 6000.0, "cash": 45000.0}
     assert alloc["bond"]["deficit"] == 2000.0
     assert alloc["bond"]["above_floor"] is False
+    # 顶部分类三桶：红利低波（三子桶合并）、债券底仓（底线）、流动仓位（参考、不参与再平衡）
+    groups = {g["group"]: g for g in alloc["groups"]}
+    assert [g["group"] for g in alloc["groups"]] == ["dividend_lowvol", "bond", "flow"]
+    gdiv = groups["dividend_lowvol"]
+    assert gdiv["label"] == "红利低波" and gdiv["role"] == "target"
+    assert [c["bucket"] for c in gdiv["children"]] == ["dividend", "fcf", "value100"]
+    assert gdiv["amount"] == 31000.0 and gdiv["weight"] == pytest.approx(0.31)
+    assert gdiv["target_weight"] == pytest.approx(0.30) and gdiv["diff_amount"] == 1000.0
+    assert gdiv["deviation_pp"] == pytest.approx(1.0)
+    gbond = groups["bond"]
+    assert [c["bucket"] for c in gbond["children"]] == ["bond"]
+    assert gbond["amount"] == 8000.0 and gbond["weight"] == pytest.approx(0.08)
+    assert gbond["target_weight"] == pytest.approx(0.10) and gbond["diff_amount"] == -2000.0
+    gflow = groups["flow"]
+    assert [c["bucket"] for c in gflow["children"]] == ["ammo_index", "ammo_active", "ammo_cash"]
+    assert gflow["amount"] == 61000.0 and gflow["weight"] == pytest.approx(0.61)
+    assert gflow["target_weight"] == pytest.approx(0.60) and gflow["reference"] is True
+    assert gflow["target_amount"] is None and gflow["diff_amount"] is None
+    assert sum(g["amount"] for g in alloc["groups"]) == pytest.approx(alloc["total"])
+    assert sum(g["weight"] for g in alloc["groups"]) == pytest.approx(1.0)
 
     plan = pa.rebalance_plan(st, alloc, quotes)
     assert [s["bucket"] for s in plan["sells"]] == ["dividend"]
@@ -806,8 +827,10 @@ def test_merge_editable_auto_plan_when_adding_index_holding():
 
 def _sq40_state(n_plans, *, a0=56993.0, p=30.0, start_asof="2026-12-18"):
     hs = [fund_h(f"h{i}", f"02549{i}", "ammo_index", 0.0, f"IDX{i}") for i in range(1, n_plans + 1)]
+    # 新口径 A0 = 当前总资产：用一笔基准资产占位，使 total_before == a0（不参与定投、不占弹药）
+    hs.append(cash_h("hA0", "基准资产", "ammo_active", a0))
     plans = [mk_plan(f"p{i}", f"h{i}", f"IDX{i}", start_asof=start_asof) for i in range(1, n_plans + 1)]
-    st = mk_state(hs, plans, a0=100000.0, dca_mode="sq40", sq40_a0=a0)
+    st = mk_state(hs, plans, a0=100000.0, a0_mode="auto", dca_mode="sq40")
     market = mk_market(*[mk_idx(f"IDX{i}", f"测试{i}", p) for i in range(1, n_plans + 1)])
     return st, market
 
@@ -817,7 +840,7 @@ def test_sq40_unit_formula_scales_sublinearly_and_clamps():
     totals = []
     for n in range(1, 10):
         st, _ = _sq40_state(n, a0=a0)
-        u = pa.effective_unit_info(st, st["settings"], ASOF)
+        u = pa.effective_unit_info(st, st["settings"], ASOF, total=a0)
         eff = max(3, min(8, n))
         base = a0 * 0.004 / math.sqrt(eff)
         weekly = base * 12 / 52
@@ -851,32 +874,43 @@ def test_sq40_participants_only_count_active_started_ammo_plans():
     assert n_raw == 1 and n_eff == 3, "参与只数少于 3 时按 N=3 保底，原始只数留给页面提示"
 
 
-def test_sq40_default_offs_classic_unchanged():
-    assert pa.default_settings()["dca_mode"] == "classic"
+def test_sq40_is_default_and_classic_still_supported():
+    assert pa.default_settings()["dca_mode"] == "sq40"
     assert pa.default_settings()["sq40_a0"] == 0.0
     st, _ = _sq40_state(4, a0=56993.0)
+    u = pa.effective_unit_info(st, st["settings"], ASOF, total=56993.0)
+    assert u["dca_mode"] == "sq40" and u["a0"] == pytest.approx(56993.0)
+    assert u["sq40"]["base_monthly"] == pytest.approx(56993.0 * 0.004 / 2, abs=0.01)
+    # 旧版 classic 仍可显式选择：沿用现行 U 公式与 override
     st["settings"]["dca_mode"] = "classic"
-    u = pa.effective_unit_info(st, st["settings"], ASOF)
+    st["settings"]["a0_mode"] = "fixed"
+    u = pa.effective_unit_info(st, st["settings"], ASOF, total=999999.0)
     assert u["dca_mode"] == "classic" and "sq40" not in u
     assert u["unit"] == pytest.approx(100000 * 0.005 * 12 / 52, abs=1e-4)
-    # classic 仍支持 override；SQ40 忽略 unit_override，只用固定 sq40_a0 公式
+    # classic override 可用；SQ40 忽略 unit_override，只按“当前总资产×0.4%÷√N”
     st["settings"]["unit_override"] = 500.0
     assert pa.effective_unit_info(st, st["settings"], ASOF)["unit"] == pytest.approx(500.0, abs=0.01)
     st["settings"]["dca_mode"] = "sq40"
-    assert pa.effective_unit_info(st, st["settings"], ASOF)["unit"] == pytest.approx(
+    assert pa.effective_unit_info(st, st["settings"], ASOF, total=56993.0)["unit"] == pytest.approx(
         56993.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
 
 
-def test_sq40_a0_is_fixed_and_ignores_total():
+def test_sq40_a0_is_current_total_and_ignores_legacy_inputs():
     st, _ = _sq40_state(4, a0=56993.0)
-    st["settings"]["a0_mode"] = "auto"
+    st["settings"]["a0_mode"] = "fixed"
     st["settings"]["initial_asset"] = 12345.0
+    st["settings"]["sq40_a0"] = 777.0
+    st["settings"]["unit_override"] = 500.0
     u = pa.effective_unit_info(st, st["settings"], ASOF, total=999999.0)
-    assert u["a0"] == pytest.approx(56993.0) and u["a0_mode"] == "fixed"
+    assert u["a0"] == pytest.approx(999999.0) and u["a0_mode"] == "auto"
+    assert u["source"] == "sq40" and u["override"] is None
+    assert u["unit"] == pytest.approx(999999.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
     assert u["sq40"]["n"] == 4
-    # 参数 total 换成多大的总资产都不影响 SQ40 基数
-    u2 = pa.effective_unit_info(st, st["settings"], ASOF, total=1.0)
-    assert u2["unit"] == u["unit"]
+    # 总资产变化，SQ40 的 A0 与每份金额随之变化（旧 sq40_a0/initial_asset 均不再生效）
+    u2 = pa.effective_unit_info(st, st["settings"], ASOF, total=50000.0)
+    assert u2["a0"] == pytest.approx(50000.0)
+    assert u2["unit"] == pytest.approx(50000.0 * 0.004 / 2 * 12 / 52, abs=1e-3)
+    assert u2["unit"] < u["unit"] and u2["sq40"]["base_monthly"] < u["sq40"]["base_monthly"]
 
 
 def test_sq40_process_week_monthly_n_lock_and_new_month():
@@ -888,47 +922,69 @@ def test_sq40_process_week_monthly_n_lock_and_new_month():
     st, events = pa.process_week(st, m1, q)
     base4 = 56993.0 * 0.004 / math.sqrt(4)
     raw = base4 * 12 / 52 * 3                     # k=3 @ p=8
+    weekly4 = base4 * 12 / 52
     assert raw == pytest.approx(78.913, abs=0.01)
     assert st["trades"][-1]["amount"] == pa.round_to_10(raw) == 80.0
     t = st["trades"][-1]
     assert t["meta"]["dca_mode"] == "sq40" and t["meta"]["sq40_n"] == 4
+    assert t["meta"]["a0"] == pytest.approx(56993.0)
+    assert t["meta"]["base_monthly"] == pytest.approx(base4, abs=0.01)
+    assert t["meta"]["unit"] == pytest.approx(weekly4, abs=1e-3)
     assert st["sq40"] == {"month": "2026-12", "n": 4, "n_raw": 4}
+    total_after_1 = 56993.0 + 80.0                 # 外部资金买入后总资产增加
+    assert st["settings"]["initial_asset"] == pytest.approx(total_after_1, abs=0.01)
 
     # 月中新进第 5 只（计划生效），N 按月初锁定的 4 算，不立刻改基数
     st["holdings"].append(fund_h("h5", "025495", "ammo_index", 0.0, "IDX5"))
     st["plans"].append(mk_plan("p5", "h5", "IDX5", start_asof="2026-12-04"))
     m2 = mk_market(*[mk_idx(f"IDX{i}", f"测试{i}", 30.0, vdate=w2) for i in range(1, 6)], asof=w2)
-    st, _ = pa.process_week(st, m2, {})
+    q2 = {"025491": quote("025491", [("2026-12-14", 1.0)])}
+    st, _ = pa.process_week(st, m2, q2)
     assert st["trades"] == [t], "p=30 不买，只有第一周那一笔"
     assert st["sq40"]["n"] == 4 and st["sq40"]["n_raw"] == 5  # N 锁 4；参与只数实时 5
-    u_mid = pa.effective_unit_info(st, st["settings"], w2)
+    u_mid = pa.effective_unit_info(st, st["settings"], w2, total=total_after_1)
     assert u_mid["sq40"]["n"] == 4 and u_mid["sq40"]["n_raw"] == 5 and u_mid["sq40"]["locked"] is True
+    assert u_mid["a0"] == pytest.approx(total_after_1)
     assert st["processed"]["p5"][w2]["action"] == "none"
 
     # 新月首个数据周：按当前 5 只重算 N，下一周每只基数上调
     m3 = mk_market(mk_idx("IDX5", "测试5", 8.0, vdate=w3),
                    *[mk_idx(f"IDX{i}", f"测试{i}", 30.0, vdate=w3) for i in range(1, 5)], asof=w3)
-    q3 = {"025495": quote("025495", [("2027-01-11", 1.0)])}
+    q3 = {"025491": quote("025491", [("2027-01-11", 1.0)]),
+          "025495": quote("025495", [("2027-01-11", 1.0)])}
     st, _ = pa.process_week(st, m3, q3)
     assert st["sq40"] == {"month": "2027-01", "n": 5, "n_raw": 5}
-    base5 = 56993.0 * 0.004 / math.sqrt(5)
+    # 新月 A0 = 月初当前总资产（含第一笔 80 元买入），不是旧 fixed sq40_a0
+    base5 = total_after_1 * 0.004 / math.sqrt(5)
     assert st["trades"][-1]["amount"] == pa.round_to_10(base5 * 12 / 52 * 3)
-    assert st["trades"][-1]["meta"]["sq40_n"] == 5
-    assert pa.effective_unit_info(st, st["settings"], w3)["unit"] == pytest.approx(base5 * 12 / 52, abs=1e-3)
+    t3 = st["trades"][-1]
+    assert t3["meta"]["sq40_n"] == 5 and t3["meta"]["a0"] == pytest.approx(total_after_1)
+    assert t3["meta"]["base_monthly"] == pytest.approx(base5, abs=0.01)
+    total_after_3 = total_after_1 + t3["amount"]
+    assert st["settings"]["initial_asset"] == pytest.approx(total_after_3, abs=0.01)
+    # 同步后的页面按最新总资产显示下周口径（买入使总资产略增）
+    assert pa.effective_unit_info(st, st["settings"], w3, total=total_after_3)["unit"] == pytest.approx(
+        total_after_3 * 0.004 / math.sqrt(5) * 12 / 52, abs=1e-3)
 
 
-def test_sq40_auto_still_does_not_move_fixed_a0_in_process_week():
+def test_sq40_process_week_uses_total_and_records_trade_meta():
     st, _ = _sq40_state(4, a0=56993.0, p=30.0)
-    st["settings"]["a0_mode"] = "auto"
     st["settings"]["initial_asset"] = 100000.0
     m = mk_market(mk_idx("IDX1", "测试1", 8.0),
                   *[mk_idx(f"IDX{i}", f"测试{i}", 30.0) for i in range(2, 5)])
     q = {"025491": quote("025491", [("2026-12-28", 1.0)])}
     st, _ = pa.process_week(st, m, q)
     assert st["trades"] and st["trades"][0]["amount"] == 80.0
-    assert st["settings"]["sq40_a0"] == pytest.approx(56993.0)
-    assert st["settings"]["initial_asset"] == pytest.approx(80.0)  # classic 的 auto 写回保持旧行为
-    assert pa.effective_unit_info(st, st["settings"], ASOF, total=80.0)["a0"] == pytest.approx(56993.0)
+    t = st["trades"][0]
+    base4 = 56993.0 * 0.004 / math.sqrt(4)
+    assert t["meta"]["a0"] == pytest.approx(56993.0)
+    assert t["meta"]["base_monthly"] == pytest.approx(base4, abs=0.01)
+    assert t["meta"]["unit"] == pytest.approx(base4 * 12 / 52, abs=1e-3)
+    assert st["settings"]["sq40_a0"] == 0.0        # 旧字段不再写入
+    # auto 口径同步后把最新总资产（56993+80）落盘，仅作离线兜底；本月 A0 仍以同步前为准
+    total_after = 56993.0 + 80.0
+    assert st["settings"]["initial_asset"] == pytest.approx(total_after, abs=0.01)
+    assert pa.effective_unit_info(st, st["settings"], ASOF, total=total_after)["a0"] == pytest.approx(total_after)
 
 
 def test_sq40_buys_lowest_p_first_and_respects_ammo_cap():
@@ -936,10 +992,11 @@ def test_sq40_buys_lowest_p_first_and_respects_ammo_cap():
         fund_h("hH", "025491", "ammo_index", 0.0, "IDXH"),
         fund_h("hL", "025492", "ammo_index", 0.0, "IDXL"),
         cash_h("hc", "弹药现金", "ammo_cash", 100.0),
+        cash_h("hE", "其他仓位的资金", "ammo_active", 99900.0),
     ]
     plans = [mk_plan("pH", "hH", "IDXH", "ammo"), mk_plan("pL", "hL", "IDXL", "ammo")]
     # 计划列表刻意把高分位放前面：SQ40 按 p 升序，低分位先拿弹药
-    st = mk_state(holdings, plans, a0=100000.0, dca_mode="sq40", sq40_a0=100000.0)
+    st = mk_state(holdings, plans, a0=100000.0, dca_mode="sq40")
     market = mk_market(mk_idx("IDXH", "较高分位", 18.0), mk_idx("IDXL", "较低分位", 4.0))
     quotes = {"025491": quote("025491", [("2026-12-28", 1.0)]),
               "025492": quote("025492", [("2026-12-28", 1.0)])}
@@ -949,6 +1006,8 @@ def test_sq40_buys_lowest_p_first_and_respects_ammo_cap():
     assert len(st["trades"]) == 1
     t = st["trades"][0]
     assert t["meta"]["index_code"] == "IDXL" and t["meta"]["k"] == 5 and t["meta"]["sq40_n"] == 3
+    assert t["meta"]["a0"] == pytest.approx(100000.0)
+    assert t["meta"]["base_monthly"] == pytest.approx(100000.0 * 0.004 / math.sqrt(3), abs=0.01)
     assert t["amount"] == pytest.approx(100.0) and t["meta"]["partial"] is True
     assert st["processed"]["pL"][ASOF]["action"] == "bought"
     assert st["processed"]["pH"][ASOF]["action"] == "skipped_no_ammo"
@@ -962,10 +1021,10 @@ def test_sq40_missing_a0_waits_and_view_exposes_fields():
     assert v["unit"]["dca_mode"] == "sq40" and v["unit"]["unit"] == 0.0
     assert any("SQ40" in w for w in v["warnings"])
     pv = v["plans"][0]
-    assert pv["week_status"] == "wait_unit" and pv["week_label"] == "待设固定基准 A0"
+    assert pv["week_status"] == "wait_unit" and pv["week_label"] == "待算每份基数"
     assert pv["amount"] == 0.0
     sig = next(s for s in v["signals"] if s["index_code"] == "IDX1")
-    assert sig["status"] == "wait_unit" and sig["status_label"] == "待设固定基准 A0"
+    assert sig["status"] == "wait_unit" and sig["status_label"] == "待算每份基数"
     st2, events = pa.process_week(st, market, {})
     assert st2["trades"] == [] and events == []
 
@@ -981,28 +1040,28 @@ def test_sq40_missing_a0_waits_and_view_exposes_fields():
 
 def test_sq40_merge_editable_validation_and_switch():
     base = pa.default_state()
-    base["settings"]["a0_mode"] = "fixed"
-    base["settings"]["initial_asset"] = 100000.0
+    assert base["settings"]["dca_mode"] == "sq40"
+    # 旧备份里的 sq40_a0 / unit_override 不再被保存逻辑改写，也不再是错误/必填
+    base["settings"]["sq40_a0"] = 12345.0
+    base["settings"]["unit_override"] = 500.0
     st, errs = pa.merge_editable(base, {"settings": {"dca_mode": "sq40", "sq40_a0": 56993.0}})
     assert errs == [] and st["settings"]["dca_mode"] == "sq40"
-    assert st["settings"]["sq40_a0"] == pytest.approx(56993.0)
+    assert st["settings"]["sq40_a0"] == pytest.approx(12345.0)  # payload 的旧字段被忽略
+    assert st["settings"]["unit_override"] == pytest.approx(500.0)
 
-    # 未显式给 sq40_a0：用旧 initial_asset 兜底（老设置升级路径）
-    st2, errs2 = pa.merge_editable(base, {"settings": {"dca_mode": "sq40"}})
-    assert errs2 == [] and st2["settings"]["sq40_a0"] == pytest.approx(100000.0)
-    # 显式留空/0 → 报错（不让用户静默用旧数字）
-    _, errs3 = pa.merge_editable(base, {"settings": {"dca_mode": "sq40", "sq40_a0": ""}})
-    assert errs3 and "SQ40" in errs3[0]
-    _, errs4 = pa.merge_editable(base, {"settings": {"dca_mode": "sq40", "sq40_a0": -1}})
-    assert errs4
+    # 旧字段留空/负数也不再报错（完全不参与 SQ40 计算）
+    for bad in ("", -1, None):
+        _, errs_b = pa.merge_editable(base, {"settings": {"dca_mode": "sq40", "sq40_a0": bad}})
+        assert errs_b == []
+    # 非法模式仍报错，提示里保留两种可选模式
     _, errs5 = pa.merge_editable(base, {"settings": {"dca_mode": "unknown"}})
-    assert errs5 and "classic" in errs5[0]
-    # 切回 classic：SQ40 的 A0 保留，不丢配置，但规则用现行 U
+    assert errs5 and "classic" in errs5[0] and "sq40" in errs5[0]
+    # 切回 classic（旧备份兼容）：一次保存只有该字段变化，旧配置不被破坏
     st6, errs6 = pa.merge_editable(st, {"settings": {"dca_mode": "classic"}})
     assert errs6 == [] and st6["settings"]["dca_mode"] == "classic"
-    assert st6["settings"]["sq40_a0"] == pytest.approx(56993.0)
+    assert st6["settings"]["sq40_a0"] == pytest.approx(12345.0)
     assert pa.dca_mode(st6["settings"]) == "classic"
-    # 保存不会吞掉已有 SQ40 快照（payload 不带 sq40 时沿用 existing）
+    # 保存不会吞掉已有 SQ40 月度快照（payload 不带 sq40 时沿用 existing）
     st7 = copy.deepcopy(st)
     st7["sq40"] = {"month": "2026-12", "n": 4, "n_raw": 4}
     st8, _ = pa.merge_editable(st7, {"settings": {"dca_mode": "sq40"}})

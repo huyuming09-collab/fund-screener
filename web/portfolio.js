@@ -216,6 +216,23 @@
       + (devHtml != null ? '<div class="ar-dev">' + devHtml + '</div>' : '') + '</div>';
   }
 
+  function topGroupGoal(g) {
+    if (!g) return '';
+    if (g.role === 'target') return '目标 ' + fmtPct(g.target_weight, 0);
+    if (g.role === 'floor') return '底线 ' + fmtPct(g.target_weight, 0);
+    return '参考 ' + fmtPct(g.target_weight, 0) + ' · 不参与再平衡';
+  }
+
+  function topGroupDev(g) {
+    if (!g || g.deviation_pp == null) return '—';
+    if (g.reference) return '较参考 ' + fmtSignedPp(g.deviation_pp, 1);
+    var amt = Math.abs(Number(g.diff_amount || 0));
+    if (g.role === 'floor') {
+      return Number(g.diff_amount) >= 0 ? '高于底线 ¥' + fmtMoney(amt, 0) : '距底线还差 ¥' + fmtMoney(amt, 0);
+    }
+    return Number(g.diff_amount) >= 0 ? '超配 ¥' + fmtMoney(amt, 0) : '低配 ¥' + fmtMoney(amt, 0);
+  }
+
   function renderOverview() {
     var v = S.view, a = v.allocation, q = v.quarter, rb = v.rebalance, st = S.state;
     var hs = st.holdings || [], total = a.total || 0;
@@ -230,15 +247,21 @@
     var html = '<div class="hero card"><div class="hero-main"><div class="eyebrow">总资产</div>'
       + '<div class="hero-num">¥' + fmtMoney(total) + '</div>'
       + '<div class="hero-meta">' + hs.length + ' 条持仓' + ((a.missing || []).length ? ' · ' + a.missing.length + ' 条缺净值' : '') + '</div></div>'
-      + '<div class="hero-split">'
-      + '<div class="split"><span class="split-k" title="按桶归类，未穿透基金持仓">权益类（按桶）</span><div class="split-v">' + fmtPct(a.equity_weight, 1) + '</div><div class="split-a">¥' + fmtMoney(a.equity_amount) + '</div></div>'
-      + '<div class="split"><span class="split-k">债券 / 现金</span><div class="split-v">' + fmtPct(a.defensive_weight, 1) + '</div><div class="split-a">¥' + fmtMoney(a.defensive_amount) + '</div></div>'
-      + '</div></div>';
-    html += '<details class="help"><summary>口径说明</summary><p>权益类按桶归类，未穿透基金持仓：固收+ 基金归在债桶时，其股票敞口不计入权益。自动记账只写本页模拟持仓，不会向基金公司下单；实际成交后请核对持仓。</p></details>';
+      + '<div class="hero-split">';
+    (a.groups || []).forEach(function (g) {
+      html += '<a class="split group-card" href="#group-' + esc(g.group) + '">'
+        + '<span class="split-k">' + esc(g.label) + '</span>'
+        + '<span class="split-goal">' + esc(topGroupGoal(g)) + '</span>'
+        + '<div class="split-v">' + fmtPct(g.weight, 1) + '</div>'
+        + '<div class="split-a">¥' + fmtMoney(g.amount, 0) + '</div>'
+        + '<div class="split-dev">' + esc(topGroupDev(g)) + '</div></a>';
+    });
+    html += '</div></div>';
+    html += '<details class="help"><summary>口径说明</summary><p>红利低波目标 30%（红利低波100 20% + 自由现金流 5% + 国证价值100 5%），债券底仓底线 10%，流动仓位参考 60%（不参与再平衡）。按桶归类，未穿透基金持仓：固收+ 基金归在债桶时，其股票敞口不计入权益。自动记账只写本页模拟持仓，不会向基金公司下单；实际成交后请核对持仓。</p></details>';
     if (!(v.unit && v.unit.unit > 0)) {
       if (sq40Mode()) {
-        html += '<div class="notice-inline"><span>SQ40 已开启，还没设置固定基准 A0（0.4%×A0÷√N），每只每份金额暂时算不出。</span>'
-          + '<button type="button" class="btn small primary" data-action="goto-a0">去填固定 A0</button></div>';
+        html += '<div class="notice-inline"><span>SQ40 的 A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出。请检查持仓。</span>'
+          + '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button></div>';
       } else if (v.unit && v.unit.a0_mode === 'auto') {
         html += '<div class="notice-inline"><span>总资产为 0 或缺净值，每份金额暂时算不出。</span>'
           + '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button></div>';
@@ -289,19 +312,38 @@
     if (!el) return;
     var v = S.view, a = v.allocation, hs = a.holdings || [];
     if (!hs.length) { el.innerHTML = ''; return; }
-    var rowBy = {};
-    (a.rows || []).forEach(function (r) { rowBy[r.bucket] = r; });
-    var order = ['bond', 'dividend', 'fcf', 'value100', 'ammo_index', 'ammo_active', 'ammo_cash'];
-    var cells = '';
-    order.forEach(function (b) {
-      var r = rowBy[b];
-      if (!r) return;
-      cells += '<div class="bcell' + (Number(r.amount) > 0 ? '' : ' zero') + '">'
-        + '<div class="bc-top"><span class="bc-label">' + esc(r.label) + '</span><span class="bc-pct">' + fmtPct(r.weight, 1) + '</span></div>'
-        + bar(r.weight, '') + '<div class="bc-amt">¥' + fmtMoney(r.amount, 0) + '</div></div>';
+    function subRule(r) {
+      if (r.role === 'flex') return '流动仓位明细 · 不计目标';
+      if (r.role === 'floor') return '底线 ' + fmtPct(r.target_weight, 0) + ' · 只补不卖';
+      if (r.target_weight != null) return '目标 ' + fmtPct(r.target_weight, 0);
+      return '';
+    }
+    function subDev(r) {
+      if (r.role === 'flex' || r.deviation_pp == null) return '—';
+      var amt = Math.abs(Number(r.diff_amount || 0));
+      if (r.role === 'floor') {
+        return Number(r.diff_amount) >= 0 ? '高于底线 ¥' + fmtMoney(amt, 0) : '距底线还差 ¥' + fmtMoney(amt, 0);
+      }
+      return Number(r.diff_amount) >= 0 ? '超配 ¥' + fmtMoney(amt, 0) : '低配 ¥' + fmtMoney(amt, 0);
+    }
+    var html = '<div class="card">' + head('仓位一览', '三顶桶 → 桶内二级分类', '<button type="button" class="btn small ghost" data-action="switch-tab" data-tab="holdings">' + hs.length + ' 只基金 →</button>')
+      + '<div class="alloc-grid">';
+    (a.groups || []).forEach(function (g) {
+      html += '<div class="alloc-group" id="group-' + esc(g.group) + '">'
+        + '<div class="alloc-head"><div><h3>' + esc(g.label) + '</h3>'
+        + '<div class="ah-note">' + esc(topGroupGoal(g)) + ' · ' + esc(g.count) + ' 条持仓</div></div>'
+        + '<div class="ah-val"><b>' + fmtPct(g.weight, 1) + '</b><span>¥' + fmtMoney(g.amount, 0) + '</span></div></div>'
+        + '<div class="group-dev">' + esc(topGroupDev(g)) + '</div>';
+      (g.children || []).forEach(function (r) {
+        html += '<div class="alloc-row">'
+          + '<div class="ar-label"><b>' + esc(r.label) + '</b><span>' + esc(subRule(r)) + '</span></div>'
+          + '<div class="ar-bar">' + bar(r.weight, '') + '</div>'
+          + '<div class="ar-val"><b>' + fmtPct(r.weight, 1) + '</b><span>¥' + fmtMoney(r.amount, 0) + '</span></div>'
+          + '<div class="ar-dev">' + esc(subDev(r)) + '</div></div>';
+      });
+      html += '</div>';
     });
-    el.innerHTML = '<div class="card">' + head('仓位一览', '', '<button type="button" class="btn small ghost" data-action="switch-tab" data-tab="holdings">' + hs.length + ' 只基金 →</button>')
-      + '<div class="bgrid">' + cells + '</div></div>';
+    el.innerHTML = html + '</div></div>';
   }
 
   // ------------------------------------------------------------------ 本周操作
@@ -311,18 +353,18 @@
 
   function sq40PreviewText(a0) {
     var meta = (S.view && S.view.unit && S.view.unit.sq40) || {};
-    if (!(Number(a0) > 0) || meta.n == null) return '填写固定基准 A0 后显示预览（保存设置后按 SQ40 口径计算）。';
+    if (!(Number(a0) > 0) || meta.n == null) return 'SQ40 的 A0 自动取当前总资产；当前总资产为 0 或持仓缺少净值，暂未算出每份金额，补齐后自动计算。';
     var n = Number(meta.n), base = Number(a0) * 0.004 / Math.sqrt(n), wk = base * 12 / 52;
     var tiers = [5, 3, 2, 1].map(function (k) { return k + ' 份 ¥' + (Math.round(wk * k / 10) * 10); }).join(' · ');
     var locked = meta.locked ? '本月已锁定' : '本月未锁定（按当前参与只数预览）';
-    return 'N=' + n + '（参与 ' + (meta.n_raw != null ? meta.n_raw : n) + ' 只，' + locked + '）· 每只每月 1 份基数 ¥'
+    return 'A0 = ¥' + fmtMoney(a0, 0) + '（当前总资产，自动取）· N=' + n + '（参与 ' + (meta.n_raw != null ? meta.n_raw : n) + ' 只，' + locked + '）· 每只每月 1 份基数 ¥'
       + base.toFixed(2) + ' · 周每份 U ¥' + wk.toFixed(2) + ' · 当周到档（10 元取整）：' + tiers + '。';
   }
 
   function signalShortText(s) {
     switch (s.status) {
       case 'buy': return '本周买 ' + s.k + ' 份 · ¥' + fmtMoney(s.amount, 0) + (s.has_plan ? '' : '（未设计划）');
-      case 'wait_unit': return '本周参考买 ' + s.k + ' 份 · ' + (sq40Mode() ? '待设固定基准 A0' : '待设每份基数');
+      case 'wait_unit': return '本周参考买 ' + s.k + ' 份 · ' + (sq40Mode() ? '待算每份基数' : '待设每份基数');
       case 'sell_pending': return '第 ' + s.week_no + '/6 周 · 卖 ¥' + fmtMoney(s.slice);
       case 'sell_paused': return '卖出暂停，剩余 ' + s.left + ' 次';
       case 'sell_start': return '将生成 6 周卖出计划';
@@ -359,8 +401,8 @@
         else buySum += Number(s.amount || 0);
       });
       html += '<div class="act-total"><span class="act-k">本周参考买入</span>';
-      if (anyWait && !(buySum > 0)) html += '<b>' + (sq40Mode() ? '待设固定基准 A0' : '待设每份基数') + '</b>';
-      else html += '<b>¥' + fmtMoney(buySum, 0) + '</b>' + (anyWait ? '<span class="muted">（部分' + (sq40Mode() ? '待设基数' : '待设 U') + '）</span>' : '');
+      if (anyWait && !(buySum > 0)) html += '<b>' + (sq40Mode() ? '待算每份基数' : '待设每份基数') + '</b>';
+      else html += '<b>¥' + fmtMoney(buySum, 0) + '</b>' + (anyWait ? '<span class="muted">（部分' + (sq40Mode() ? '待算每份基数' : '待设 U') + '）</span>' : '');
       html += '<span class="act-n">' + buySigs.length + ' 只指数</span></div>';
     }
 
@@ -371,7 +413,7 @@
         btn = '<button type="button" class="btn small danger" data-action="sell-confirm" data-index="' + esc(s.index_code) + '">记录已卖</button>';
       } else if (s.status === 'wait_unit') {
         btn = sq40Mode()
-          ? '<button type="button" class="btn small primary" data-action="goto-a0">去填固定 A0</button>'
+          ? '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button>'
           : (S.view.unit && S.view.unit.a0_mode === 'auto'
           ? '<button type="button" class="btn small primary" data-action="goto-holdings">检查持仓</button>'
           : '<button type="button" class="btn small primary" data-action="goto-a0">去设 A0</button>');
@@ -381,7 +423,7 @@
       var pTxt = s.comp_pct != null ? Number(s.comp_pct).toFixed(1) : '—';
       var amtMain = '—', amtSub = '';
       if (s.status === 'buy') { amtMain = '¥' + fmtMoney(s.amount, 0); amtSub = s.k + ' 份'; }
-      else if (s.status === 'wait_unit') { amtMain = sq40Mode() ? '待填 A0' : '待设 U'; amtSub = s.k + ' 份'; }
+      else if (s.status === 'wait_unit') { amtMain = sq40Mode() ? '待算每份基数' : '待设 U'; amtSub = s.k + ' 份'; }
       else if (s.status === 'sell_pending') { amtMain = '¥' + fmtMoney(s.slice, 0); amtSub = '第 ' + s.week_no + '/6 周'; }
       else if (s.status === 'sell_start') { amtMain = '卖出'; amtSub = '待开始'; }
       else if (s.status === 'sell_paused') { amtMain = '暂停'; amtSub = '剩 ' + s.left + ' 周'; }
@@ -421,7 +463,7 @@
       var sqm = u.sq40 || {};
       html += '<div class="rule-line"><span class="u-badge">SQ40 · 每只每份 U ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '</span>'
         + '<span class="rule-txt">参与 ' + (sqm.n_raw != null ? sqm.n_raw : '—') + ' 只（N=' + (sqm.n != null ? sqm.n : '—') + '，每月首周锁定）'
-        + ' · 每只每月 1 份基数 ' + (u.unit > 0 ? '¥' + fmtMoney(sqm.base_monthly || 0) : '待设固定基准 A0') + '（0.4%×A0÷√N）'
+        + ' · 每只每月 1 份基数 ' + (u.unit > 0 ? '¥' + fmtMoney(sqm.base_monthly || 0) : '待算每份基数') + '（0.4%×总资产÷√N，总资产自动取）'
         + ' · ≤5 买 5 份 · ≤10 买 3 份 · ≤15 买 2 份 · ≤20 买 1 份；首次 ≥80 分 6 周卖完。</span></div>';
     } else {
       html += '<div class="rule-line"><span class="u-badge">每份 U ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '</span>'
@@ -484,8 +526,7 @@
       $('#secHoldings').innerHTML = html;
       return;
     }
-    html += '<div class="hold-list">';
-    hs.forEach(function (h) {
+    function holdingHtml(h) {
       var isCash = h.kind === 'cash';
       var idx = h.index_code ? uniMap[h.index_code] : null;
       var idxTxt = '';
@@ -503,7 +544,7 @@
       var valueHtml = h.value == null ? '<span class="badge amber">缺净值</span>' : '<b>¥' + fmtMoney(h.value) + '</b>';
       var weightHtml = h.weight == null ? '' : '<span>' + fmtPct(h.weight, 1) + '</span>';
       var editing = UI.quickEditId === h.id;
-      html += '<div class="hold-item' + (editing ? ' editing' : '') + '">'
+      var out = '<div class="hold-item' + (editing ? ' editing' : '') + '">'
         + '<div class="hold-row"><div class="hold-main"><div class="hold-name"><span class="cell-main">' + esc(h.name) + '</span>'
         + '<span class="tag">' + esc(h.bucket_label) + '</span></div>'
         + '<div class="cell-sub">' + fundLine + idxTxt + '</div></div>'
@@ -513,14 +554,28 @@
         + '<button type="button" class="btn small ghost" data-action="holding-edit" data-id="' + esc(h.id) + '">编辑</button></div></div>';
       if (editing) {
         var val = isCash ? (h.amount != null ? h.amount : '') : (h.shares != null ? h.shares : '');
-        html += '<div class="quick-edit"><label>' + (isCash ? '金额（元）' : '持有份额') + '</label>'
+        out += '<div class="quick-edit"><label>' + (isCash ? '金额（元）' : '持有份额') + '</label>'
           + '<input id="quickHoldingInput" type="number" step="' + (isCash ? '0.01' : '0.0001') + '" min="0" inputmode="decimal" value="' + esc(val) + '" aria-label="' + (isCash ? '持有金额' : '持有份额') + '">'
           + '<span class="quick-hint">' + (isCash ? '手工金额' : (h.nav != null ? '最新净值 ' + fmtNav(h.nav) + (h.nav_date ? '（' + esc(h.nav_date) + '）' : '') : '暂无净值')) + '</span>'
           + '<button type="button" class="btn small primary" data-action="holding-quick-save">保存</button>'
           + '<button type="button" class="btn small ghost" data-action="holding-quick-cancel">取消</button></div>';
       }
-      html += '</div>';
-    });
+      return out + '</div>';
+    }
+    var groups = a.groups || [];
+    html += '<div class="hold-list">';
+    if (groups.length) {
+      groups.forEach(function (g) {
+        var ghs = hs.filter(function (h) { return h.group === g.group; });
+        html += '<div class="hold-group-head"><div><b>' + esc(g.label) + '</b> '
+          + '<span class="muted">' + fmtPct(g.weight, 1) + ' · ¥' + fmtMoney(g.amount, 0) + '</span></div>'
+          + '<span class="hold-group-goal">' + esc(topGroupGoal(g)) + ' · ' + esc(topGroupDev(g)) + '</span></div>';
+        if (!ghs.length) html += '<div class="empty hold-group-empty">此桶暂无持仓</div>';
+        ghs.forEach(function (h) { html += holdingHtml(h); });
+      });
+    } else {
+      hs.forEach(function (h) { html += holdingHtml(h); });
+    }
     html += '</div></div>';
     $('#secHoldings').innerHTML = html;
   }
@@ -639,30 +694,27 @@
     var sq = u.dca_mode === 'sq40';
     var auto = !sq && !(u.a0_mode === 'fixed');
     var a0Now = Number(u.a0) > 0 ? u.a0 : (Number((v.allocation || {}).total) || 0);
-    var sqA0 = Number(s.sq40_a0) > 0 ? s.sq40_a0 : a0Now;
     var classicHint = '当前 U = ' + (u.unit > 0 ? '¥' + fmtMoney(u.unit_display) : '—') + '（'
       + esc(u.source === 'override' ? '自定义覆盖' : (u.a0_mode === 'auto' ? 'A0 自动 = 当前总资产' : 'A0 固定') + ' × 0.5% × 12 ÷ 52' + (u.a0 > 0 ? '，A0 = ¥' + fmtMoney(u.a0) : '')) + '）。';
-    var html = '<div class="card">' + head('设置与数据', 'A0 默认自动取当前总资产（每次同步更新），也可固定基数或自定义 U；只决定每份金额，不会自动扣款；数据保存在本机仓库 data/ 下的忽略文件里。', '');
+    var html = '<div class="card">' + head('设置与数据', 'SQ40 为默认规则：A0 自动取当前总资产（每次同步更新），不需要手填；只决定每份金额，不会自动扣款；数据保存在本机仓库 data/ 下的忽略文件里。', '');
     html += '<div class="settings-grid">';
-    html += '<div class="form-card"><h3>定投金额</h3>'
-      + '<div class="form-row"><label>扣款基数规则</label><select id="setDcaMode">'
-      + '<option value="classic"' + (sq ? '' : ' selected') + '>现行 U（每份 = A0 × 0.5% × 12 ÷ 52）</option>'
-      + '<option value="sq40"' + (sq ? ' selected' : '') + '>SQ40 · 按参与只数 N 定每只基数（0.4% × A0 ÷ √N）</option>'
-      + '</select></div>'
-      + '<div id="classicDcaFields"' + (sq ? ' style="display:none"' : '') + '>'
-      + '<div class="form-row"><label><input id="setA0Auto" type="checkbox"' + (auto ? ' checked' : '') + '> A0 自动 = 当前总资产</label></div>'
-      + '<div class="form-row" id="a0FixedRow"' + (auto ? ' style="display:none"' : '') + '><label>固定 A0（元）</label><input id="setA0" type="number" step="0.01" min="0" value="' + (Number(s.initial_asset) > 0 ? esc(s.initial_asset) : '') + '" placeholder="例如 100000"></div>'
-      + '<div class="form-row"><label>自定义每份 U（元，留空按公式）</label><input id="setU" type="number" step="0.01" min="0" value="' + (s.unit_override != null ? esc(s.unit_override) : '') + '" placeholder="留空 = A0 × 0.5% × 12 ÷ 52"></div>'
-      + '<p class="form-hint" id="setPreview">' + classicHint + '</p>'
-      + '</div>'
-      + '<div id="sq40Fields"' + (sq ? '' : ' style="display:none"') + '>'
-      + '<div class="form-row"><label>固定基准 A0（元）</label><input id="setSq40A0" type="number" step="0.01" min="0" value="' + (sqA0 > 0 ? esc(sqA0) : '') + '" placeholder="例如 50000 或 100000"></div>'
-      + '<p class="form-hint" id="setPreviewSq40">' + (sq ? sq40PreviewText(sqA0) : '填写固定基准 A0 并保存后，按 SQ40 口径计算每周每份 U 与各档金额。') + '</p>'
-      + '<p class="form-hint">SQ40 口径：N = 参与中（未暂停、已过生效周）的去重指数只数，钳在 3–8；每月首个数据周锁定，月中进出下月才改基数。'
-      + '退出定投后不再计入 N，持仓留在桶里等回本或高估卖出。A0 固定不随总资产变（建议填 50000 或 100000 这类整数）；每份金额维持 10 元取整；ammo 限额、地板、p≥80 六周卖出等硬约束沿用现行。'
-      + '新设置从下一数据周生效，默认关闭（classic）。</p>'
-      + '</div>'
-      + '<button type="button" class="btn primary small" data-action="save-settings">保存设置</button></div>';
+    html += '<div class="form-card"><h3>定投金额</h3>';
+    if (sq) {
+      html += '<div class="rule-readonly"><span class="u-badge">SQ40</span><b>按参与只数 N 定每只基数</b></div>'
+        + '<p class="form-hint">每只每月 1 份基数 = 总资产 A0 × 0.4% ÷ √N；当周每份 U = 月基数 × 12 ÷ 52。A0 自动取每次同步开始时的总资产（三桶全部持仓合计）。</p>'
+        + '<p class="form-hint" id="setPreviewSq40">' + sq40PreviewText(a0Now) + '</p>'
+        + '<p class="form-hint">SQ40 口径：N = 参与中（未暂停、已过生效周）的去重指数只数，钳在 3–8；每月首个数据周锁定，月中进出下月才改基数。退出定投后不再计入 N，持仓留在桶里等回本或高估卖出。每份金额维持 10 元取整；ammo 限额、地板、p ≥ 80 六周卖出等硬约束沿用现行。新计划从下一数据周生效。</p>';
+    } else {
+      html += '<div class="notice-inline"><span>当前为旧版 classic 口径，仅用于旧备份兼容；新同步和新状态默认使用 SQ40。</span></div>'
+        + '<div id="classicDcaFields">'
+        + '<div class="form-row"><label><input id="setA0Auto" type="checkbox"' + (auto ? ' checked' : '') + '> A0 自动 = 当前总资产</label></div>'
+        + '<div class="form-row" id="a0FixedRow"' + (auto ? ' style="display:none"' : '') + '><label>固定 A0（元）</label><input id="setA0" type="number" step="0.01" min="0" value="' + (Number(s.initial_asset) > 0 ? esc(s.initial_asset) : '') + '" placeholder="例如 100000"></div>'
+        + '<div class="form-row"><label>自定义每份 U（元，留空按公式）</label><input id="setU" type="number" step="0.01" min="0" value="' + (s.unit_override != null ? esc(s.unit_override) : '') + '" placeholder="留空 = A0 × 0.5% × 12 ÷ 52"></div>'
+        + '<p class="form-hint" id="setPreview">' + classicHint + '</p>'
+        + '</div>'
+        + '<button type="button" class="btn primary small" data-action="save-settings">保存设置</button>';
+    }
+    html += '</div>';
     html += '<div class="form-card"><h3>数据与备份</h3><ul class="kv">'
       + '<li><span>估值数据基准</span><b>' + esc(d.asof || '—') + '</b></li>'
       + '<li><span>data.js 更新</span><b>' + esc(d.mtime ? fmtTime(d.mtime) : '—') + '</b></li>'
@@ -720,9 +772,17 @@
     UI.modal = { type: 'holding', id: holdingId || null, lookup: lookup, kind: kind };
 
     var buckets = (S.view && S.view.buckets) || [];
-    var bucketOpts = buckets.map(function (b) {
+    function bucketOption(b) {
       return '<option value="' + esc(b.bucket) + '"' + (b.bucket === h.bucket ? ' selected' : '') + '>' + esc(b.label) + '</option>';
-    }).join('');
+    }
+    var groupOrder = [];
+    buckets.forEach(function (b) { if (b.group && groupOrder.indexOf(b.group) < 0) groupOrder.push(b.group); });
+    var bucketOpts = groupOrder.length
+      ? groupOrder.map(function (gid) {
+        var kids = buckets.filter(function (b) { return b.group === gid; });
+        return '<optgroup label="' + esc(kids[0].group_label || gid) + '">' + kids.map(bucketOption).join('') + '</optgroup>';
+      }).join('')
+      : buckets.map(bucketOption).join('');
     var uni = (S.view && S.view.universe) || [];
     var indexOpts = '<option value="">未绑定（不产生买卖信号）</option>' + uni.map(function (x) {
       return '<option value="' + esc(x.code) + '"' + (x.code === (h.index_code || '') ? ' selected' : '') + '>' + esc(x.name) + '（' + esc(x.code) + '）· ' + esc(x.type || '') + ' · 分位 ' + (x.comp_pct != null ? Number(x.comp_pct).toFixed(1) : '—') + '</option>';
@@ -1126,22 +1186,7 @@
   }
 
   async function saveSettings() {
-    var modeEl = $('#setDcaMode');
-    var mode = modeEl ? modeEl.value : 'classic';
-    if (mode === 'sq40') {
-      var sqEl = $('#setSq40A0');
-      var sqRaw = sqEl ? String(sqEl.value || '').trim() : '';
-      var sqA0 = parseNum(sqRaw);
-      if (sqRaw === '' || sqA0 == null || sqA0 <= 0) {
-        toast('SQ40 需要填写大于 0 的固定基准 A0', 'err');
-        return;
-      }
-      var nextSq = Object.assign({}, S.state.settings, { dca_mode: 'sq40', sq40_a0: sqA0 });
-      UI.settingsDirty = false;
-      var jSq = await persist({ settings: nextSq });
-      if (!jSq) UI.settingsDirty = true;
-      return;
-    }
+    if (sq40Mode()) return;  // SQ40 为只读口径（A0 自动取总资产），无需保存设置
     var a0El = $('#setA0'), uEl = $('#setU'), autoEl = $('#setA0Auto');
     var auto = !(autoEl && !autoEl.checked);
     var a0 = auto ? parseNum(S.view && S.view.unit ? S.view.unit.a0 : '') : parseNum(a0El ? a0El.value : '');
@@ -1252,7 +1297,7 @@
       UI.tab = 'more';
       applyTab(true);
       setTimeout(function () {
-        var el = (sq40Mode() && $('#setSq40A0')) || $('#setA0Auto') || $('#setA0');
+        var el = $('#setA0Auto') || $('#setA0');
         if (el) { el.focus(); try { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {} }
       }, 30);
     },
@@ -1289,22 +1334,6 @@
       if (!t) return;
       if (t.id === 'hf_bucket') { updateHoldingModalFields(); return; }
       if (t.id === 'pl_source') { updatePlanModalFields(); return; }
-      if (t.id === 'setDcaMode') {
-        var isSq = t.value === 'sq40';
-        var cf = $('#classicDcaFields'), sf = $('#sq40Fields');
-        if (cf) cf.style.display = isSq ? 'none' : '';
-        if (sf) sf.style.display = isSq ? '' : 'none';
-        if (isSq) {
-          var sqIn = $('#setSq40A0');
-          if (sqIn && !String(sqIn.value || '').trim()) {
-            var curA0 = (S.view && S.view.unit && Number(S.view.unit.a0) > 0)
-              ? S.view.unit.a0 : ((S.view && S.view.allocation && S.view.allocation.total) || '');
-            sqIn.value = curA0 || '';
-          }
-        }
-        UI.settingsDirty = true;
-        return;
-      }
       if (t.id === 'setA0Auto') {
         var row = $('#a0FixedRow'), a0El = $('#setA0');
         if (row) row.style.display = t.checked ? 'none' : '';
@@ -1322,10 +1351,6 @@
       var t = e.target;
       if (!t) return;
       if (t.closest && t.closest('#secSettings')) { UI.settingsDirty = true; }
-      if (t.id === 'setSq40A0' && sq40Mode()) {
-        var spv = $('#setPreviewSq40');
-        if (spv) spv.textContent = sq40PreviewText(parseNum(t.value || ''));
-      }
       if (t.id === 'valSearch') {
         UI.valQuery = t.value || '';
         UI.valShowAll = false;
