@@ -56,6 +56,7 @@ def wallet_band(p):
 
 
 def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
+                  d_weights=None,
                   buy_tiers=BUY, sell_tiers=SELL, N=6, unit=BASE_UNIT,
                   monthly_add=0.0, monthly_budget=None, ammo_fraction=None,
                   depth_wallets=None, wallet_borrow=False, ladder=None,
@@ -98,11 +99,31 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                   c 取初始可用弹药占比（默认初始可用 70% 总资产）时，高位可以完全不买。
     target_ammo_close_months: 弹药差额分几个月花完（K），K 越小越激进。
     monthly_budget_cap: 任何预算规则的单月上限（占 total0 的比例）；None = 不封顶。
+    d_weights: 仅当 d_ret 是 DataFrame 时生效。D 底仓拆成多只资产（如红利低波 20% +
+               自由现金流 5% + 价值100 5%），按列名对齐周收益；缺列的周该资产当周收益按 0。
+               权重未给则等权；每周各资产各自涨跌（权重漂移），季末先把 D 总市值调回 wD×总资产
+               （与单资产口径相同，差额与 vB 往来并记换手），再在 D 内部恢复目标权重（内部换仓
+               不另计成本，与单资产季末再平衡的既有假设一致）。单资产 Series 路径完全不变。
     """
     codes = list(cs)
     total0 = 100.0
     vD = total0 * wD
     vB = total0 - vD
+    d_cols = None
+    d_w = None
+    d_vals = None
+    if isinstance(d_ret, pd.DataFrame):
+        d_cols = list(d_ret.columns)
+        if d_weights is None:
+            d_w = np.array([1.0 / len(d_cols)] * len(d_cols), dtype=float)
+        else:
+            d_w = np.asarray(list(d_weights), dtype=float)
+        if len(d_w) != len(d_cols):
+            raise ValueError("d_weights 长度必须等于 d_ret 列数")
+        if not np.isfinite(d_w).all() or (d_w < 0).any() or d_w.sum() <= 0:
+            raise ValueError("d_weights 必须是非负且有正的权重")
+        d_w = d_w / d_w.sum()
+        d_vals = {col: vD * float(w) for col, w in zip(d_cols, d_w)}
     hold = {c: 0.0 for c in codes}
     sbase = {c: None for c in codes}
     active = {c: None for c in codes}
@@ -123,7 +144,14 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
     qdates = set(pd.date_range(grid[0], grid[-1], freq="QE")) if rebal_d else set()
     for i, T in enumerate(grid):
         wk = T.to_period("W")
-        if wk in d_ret.index:
+        if d_vals is not None:
+            for col in d_cols:
+                if wk in d_ret.index:
+                    r = d_ret.at[wk, col]
+                    if np.isfinite(r):
+                        d_vals[col] *= 1.0 + float(r)
+            vD = float(sum(d_vals.values()))
+        elif wk in d_ret.index:
             vD *= 1.0 + float(d_ret.loc[wk])
         if wk in bond_ret.index:
             vB *= 1.0 + float(bond_ret.loc[wk])
@@ -316,6 +344,15 @@ def run_ammo_cash(cs, cl, grid, d_ret, bond_ret, *, wD=0.20, floor=0.10,
                     vD += use
                     vB -= use
                     turned += use
+            if d_vals is not None:
+                # 季末 D 内部恢复目标权重（先按刚与 vB 往来后的 D 总市值缩放，再归到 wD 比例）
+                s = float(sum(d_vals.values()))
+                if s > 0 and vD > 0:
+                    k = vD / s
+                    for col in d_cols:
+                        d_vals[col] *= k
+                for col, w in zip(d_cols, d_w):
+                    d_vals[col] = vD * float(w)
         total = vD + vB + sum(hold.values())
         values.append(total)
         flows.append(flow)
