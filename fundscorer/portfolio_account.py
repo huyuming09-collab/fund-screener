@@ -61,6 +61,10 @@ FIXED_TOTAL_WEIGHT = 0.40
 UNIT_RATIO_PER_YEAR = 0.005          # 每份 = A0 × 0.5% / 年
 WEEKS_PER_YEAR = 52
 UNIT_ROUND = 10.0                    # 10 元一档
+# SQ40（按参与只数 N 定每只每份基数；docs/51 §7.5–7.6）
+SQ40_ALPHA = 0.004                   # 每只每月每份基数 = A0 × 0.4% ÷ √N
+SQ40_N_MIN = 3
+SQ40_N_MAX = 8
 MAX_STALE_DAYS = 10                  # 估值数据超过 10 天不出信号
 SELL_TRIGGER = 80.0
 SELL_WEEKS = 6
@@ -312,6 +316,98 @@ def dca_amount(k: int, unit: float) -> dict:
     return {"raw": round(raw, 2), "amount": dca_round(raw)}
 
 
+# --------------------------------------------------------------------------- SQ40：按参与只数 N 定基数
+
+def dca_mode(settings: dict | None) -> str:
+    """定投基数规则：classic（现行 U，默认）或 sq40（按参与只数 N 定每只每份基数）。"""
+    return "sq40" if (settings or {}).get("dca_mode") == "sq40" else "classic"
+
+
+def _sq40_participants(state: dict, asof: str | None = None) -> tuple[int, int]:
+    """SQ40 的 N：参与中（active、已过 start_asof、持仓仍在）的去重指数只数。
+
+    原始只数用于页面提示是否超出 3–8；生效 N 钳在 [3, 8]。暂停（active=False）的
+    计划不计入 N；持仓留在桶里等回本或高估卖出不影响计数。
+    """
+    hids = {h.get("id") for h in state.get("holdings") or []
+            if h.get("id") and h.get("bucket") == "ammo_index"}
+    d_asof = _as_date(asof)
+    codes: set[str] = set()
+    for p in state.get("plans") or []:
+        if not p.get("active", True):
+            continue
+        if p.get("holding_id") not in hids:
+            continue
+        code = str(p.get("index_code") or "")
+        if not code:
+            continue
+        d_start = _as_date(p.get("start_asof"))
+        if d_asof and d_start and d_asof <= d_start:
+            continue
+        codes.add(code)
+    raw = len(codes)
+    eff = max(SQ40_N_MIN, min(SQ40_N_MAX, raw if raw > 0 else SQ40_N_MIN))
+    return eff, raw
+
+
+def _sq40_snapshot(state: dict, asof: str | None) -> dict:
+    """某数据周的 SQ40 月度快照。
+
+    同一自然月沿用当月首次锁定的 N（月中进出、暂停不立刻改基数）；新月若未处理过，
+    按当前参与只数给预览（locked=False），等 process_week 时落盘。
+    """
+    month = str(asof or "")[:7]
+    stored = state.get("sq40") if isinstance(state.get("sq40"), dict) else {}
+    if month and stored.get("month") == month and stored.get("n") is not None:
+        n_eff = max(SQ40_N_MIN, min(SQ40_N_MAX, int(_num(stored.get("n"), SQ40_N_MIN))))
+        # n 锁定当月不变；n_raw 显示当前参与只数（月中新进/暂停也能在页面看出来）
+        _, n_raw = _sq40_participants(state, asof)
+        return {"month": month, "n": n_eff, "n_raw": n_raw, "locked": True}
+    n_eff, n_raw = _sq40_participants(state, asof)
+    return {"month": month, "n": n_eff, "n_raw": n_raw, "locked": False}
+
+
+def _sq40_unit(settings: dict, n_eff: int) -> tuple[float, float, float]:
+    """SQ40：每只每月 1 份基数 b = 0.4%×A0÷√N，周每份 U = b×12/52。
+
+    返回 (a0, 月基数 b, 周每份 U)。A0 固定取 settings.sq40_a0，不受 auto 总资产影响。
+    """
+    a0 = _num((settings or {}).get("sq40_a0"), 0.0)
+    if a0 <= 0:
+        return 0.0, 0.0, 0.0
+    n = max(SQ40_N_MIN, min(SQ40_N_MAX, int(n_eff)))
+    base = a0 * SQ40_ALPHA / math.sqrt(n)
+    return a0, base, base * 12 / WEEKS_PER_YEAR
+
+
+def effective_unit_info(state: dict, settings: dict | None, asof: str | None,
+                        total: float | None = None) -> dict:
+    """页面/记账共用的本周每份金额口径（classic 原样；sq40 用当月锁定的 N 与固定 A0）。"""
+    s = settings or {}
+    if dca_mode(s) != "sq40":
+        out = unit_info(s, total=total)
+        out["dca_mode"] = "classic"
+        return out
+    snap = _sq40_snapshot(state, asof)
+    a0, base, unit = _sq40_unit(s, snap["n"])
+    tiers = []
+    for k, label in ((5, "p ≤ 5"), (3, "5 < p ≤ 10"), (2, "10 < p ≤ 15"), (1, "15 < p ≤ 20")):
+        raw = unit * k
+        tiers.append({"k": k, "label": label, "raw": round(raw, 2), "amount": dca_round(raw)})
+    return {
+        "a0": a0,
+        "a0_mode": "fixed",
+        "unit": round(unit, 4),
+        "unit_display": round(unit, 2),
+        "source": "sq40",
+        "override": None,
+        "formula": "A0 × 0.4% ÷ √N × 12 / 52",
+        "tiers": tiers,
+        "dca_mode": "sq40",
+        "sq40": dict(snap, a0=round(a0, 2), base_monthly=round(base, 2)),
+    }
+
+
 # --------------------------------------------------------------------------- 默认状态
 
 def default_settings() -> dict:
@@ -319,6 +415,8 @@ def default_settings() -> dict:
         "initial_asset": 0.0,
         "a0_mode": "auto",
         "unit_override": None,
+        "dca_mode": "classic",   # classic=现行 U（默认）；sq40=按参与只数 N 定基数
+        "sq40_a0": 0.0,          # SQ40 固定基准 A0（启用时填/冻结，不随 auto 总资产变）
         "quarter_done": "",
         "sell_proceeds_holding_id": None,
         "nav_ttl_hours": 3,
@@ -335,6 +433,7 @@ def default_state() -> dict:
         "plans": [],
         "sell_plans": {},
         "processed": {},
+        "sq40": {},   # SQ40 当月锁定快照 {"month":"YYYY-MM","n":生效N,"n_raw":参与只数}
         "trades": [],
         "last_events": None,
     }
@@ -893,11 +992,32 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
 
     hmap = {h["id"]: h for h in state["holdings"]}
     # 本周 U 以同步开始时的总资产计一次（同一周内各计划同基数；买入后不复算造成顺序依赖）。
-    total_before = compute_allocation(state, quotes).get("total", 0.0)
-    unit = unit_amount(settings, total=total_before)
+    mode = dca_mode(settings)
+    sq40_n = None
+    if mode == "sq40":
+        # SQ40：本月首个处理的周锁定 N（月中进出不立刻改基数）；A0 固定不随总资产变。
+        snap = _sq40_snapshot(state, asof)
+        state["sq40"] = {"month": snap["month"], "n": snap["n"], "n_raw": snap["n_raw"]}
+        sq40_n = snap["n"]
+        _, _, unit = _sq40_unit(settings, sq40_n)
+    else:
+        total_before = compute_allocation(state, quotes).get("total", 0.0)
+        unit = unit_amount(settings, total=total_before)
     processed = state["processed"]
 
-    for plan in state["plans"]:
+    plan_list = list(state["plans"])
+    if mode == "sq40":
+        # SQ40 推荐口径：弹药有限时按当周 p 升序买（classic 保持原顺序不动）。
+        def _sq40_sort_key(item):
+            pos, pl = item
+            ix = indices.get(str(pl.get("index_code") or ""))
+            val = ix.get("comp_pct") if ix else None
+            if val is None or not is_fresh(ix, asof):
+                return (2, 999.0, pos)
+            return (0, _num(val), pos)
+        plan_list = [pl for _, pl in sorted(enumerate(plan_list), key=_sq40_sort_key)]
+
+    for plan in plan_list:
         if not plan.get("active", True):
             continue
         pid = str(plan.get("id") or "")
@@ -988,6 +1108,8 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
                 "raw_amount": amt_info["raw"],
                 "rounded_amount": amt_info["amount"],
                 "partial": partial,
+                "dca_mode": mode,
+                "sq40_n": sq40_n,
                 "fund_code": h.get("code"),
                 "fund_name": h.get("name"),
             },
@@ -1214,6 +1336,15 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
     # 只有低估买入档需要金额换算；p>20 的持有/高估卖出不依赖 U。
     if unit <= 0 and pv <= 20.0:
         k = buy_tier(pv)
+        if dca_mode(state.get("settings")) == "sq40":
+            out.update({
+                "status": "wait_unit", "status_label": "待设固定基准 A0",
+                "k": k, "raw_amount": 0.0, "amount": 0.0,
+                "message": (f"p={pv:.1f} ≤20：本周参考买 {k} 份；SQ40 已开启但还没设置固定基准 A0"
+                            f"（0.4%×A0÷√N），每只每份基数算不出，本周暂不自动记账。"
+                            f"去「更多」填写固定基准 A0 后从下一数据周生效。"),
+            })
+            return out
         auto = a0_mode(state.get("settings")) == "auto"
         out.update({
             "status": "wait_unit", "status_label": "待算每份基数" if auto else "待设每份基数",
@@ -1395,12 +1526,18 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
     if unit <= 0:
         auto = a0_mode(state.get("settings")) == "auto"
         out["week_status"] = "wait_unit"
-        out["week_label"] = "待算每份基数" if auto else "待设每份基数"
-        if auto:
+        if dca_mode(state.get("settings")) == "sq40":
+            out["week_label"] = "待设固定基准 A0"
+            out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
+                              f"但 SQ40 还未设置固定基准 A0（0.4%×A0÷√N），每只每份金额算不出，"
+                              f"不会自动记账。去「更多」填写固定基准 A0 后从下一数据周生效。")
+        elif auto:
+            out["week_label"] = "待算每份基数"
             out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
                               f"但当前总资产为 0 或持仓缺少净值，每份金额暂时算不出（A0 自动取当前总资产），"
                               f"补全后下次同步会自动检查。")
         else:
+            out["week_label"] = "待设每份基数"
             out["message"] = (f"本周（{asof}）p={_num(p):.1f} 在买入档（{k} 份），"
                               f"但还没设置每份基数 U，金额未算，不会自动记账。去「更多」设置后从下一数据周生效。")
         return out
@@ -1429,7 +1566,7 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     indices = market.get("indices") or {}
     settings = state.get("settings") or default_settings()
     allocation = compute_allocation(state, quotes)
-    uinfo = unit_info(settings, total=allocation.get("total"))
+    uinfo = effective_unit_info(state, settings, asof, total=allocation.get("total"))
     unit = float(uinfo["unit"])
     rebal = rebalance_plan(state, allocation, quotes)
     qwin = rebalance_window(asof, today=today)
@@ -1448,10 +1585,18 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     if unbound:
         warnings.append(f"有 {len(unbound)} 条「弹药·已投指数」持仓未绑定跟踪指数，已跳过买卖信号；可在「持仓」页点「识别未绑定」。")
     if unit <= 0:
-        if a0_mode(settings) == "fixed":
+        if uinfo.get("dca_mode") == "sq40":
+            warnings.append("SQ40 已开启，但还没设置固定基准 A0（到「更多」填固定基准 A0），每只每份金额暂时算不出。")
+        elif a0_mode(settings) == "fixed":
             warnings.append("还没设置每份基数 U（到「更多」填固定的总资产 A0，或自定义 U），金额暂时无法换算。")
         else:
             warnings.append("A0 自动取当前总资产，但当前总资产为 0 或持仓缺少净值，暂未算出每份金额 U。")
+    if uinfo.get("dca_mode") == "sq40":
+        sqraw = int(_num((uinfo.get("sq40") or {}).get("n_raw"), 0))
+        if sqraw < SQ40_N_MIN:
+            warnings.append(f"SQ40 当前参与中的定投指数只有 {sqraw} 只，N 按 {SQ40_N_MIN} 算；计划请在 3 只以上效果更稳。")
+        elif sqraw > SQ40_N_MAX:
+            warnings.append(f"SQ40 当前参与中的定投指数有 {sqraw} 只，N 按 {SQ40_N_MAX} 封顶（再多也只按 8 只算）。")
     if not asof:
         warnings.append("未读到估值数据（web/data.js 缺失或格式异常）。")
     # 同一指数重复 active 计划（理论上保存校验会拦住）
@@ -1660,6 +1805,22 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
                     errs.append("自定义每份基数 U 必须大于 0，或留空使用公式")
                 else:
                     old["unit_override"] = round(v, 4)
+        if "dca_mode" in new:
+            dm = str(new.get("dca_mode") or "classic")
+            if dm not in ("classic", "sq40"):
+                errs.append("定投基数规则只能是 classic（现行）或 sq40（按参与只数 N 定基数）")
+            else:
+                old["dca_mode"] = dm
+        if "sq40_a0" in new:
+            raw_sq = new.get("sq40_a0")
+            if raw_sq is None or str(raw_sq).strip() == "":
+                old["sq40_a0"] = 0.0
+            else:
+                v = _num(raw_sq, -1.0)
+                if v < 0:
+                    errs.append("SQ40 固定基准 A0 不能为负")
+                else:
+                    old["sq40_a0"] = round(v, 2)
         if "quarter_done" in new:
             old["quarter_done"] = str(new.get("quarter_done") or "")[:16]
         if "sell_proceeds_holding_id" in new:
@@ -1668,6 +1829,18 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
         if "nav_ttl_hours" in new:
             ttl = _num(new.get("nav_ttl_hours"), 3.0)
             old["nav_ttl_hours"] = min(24.0, max(0.25, ttl))
+
+    # SQ40 启用必须有固定基准 A0：老设置里已有 initial_asset 时作为首次启用兜底（仅未显式传 sq40_a0）。
+    if dca_mode(st["settings"]) == "sq40":
+        sqa0 = _num(st["settings"].get("sq40_a0"), 0.0)
+        if sqa0 <= 0:
+            body = payload.get("settings") if isinstance(payload.get("settings"), dict) else {}
+            explicit = "sq40_a0" in body
+            init = _num(st["settings"].get("initial_asset"), 0.0)
+            if not explicit and init > 0:
+                st["settings"]["sq40_a0"] = round(init, 2)
+            else:
+                errs.append("启用 SQ40 需要先填写固定的基准 A0（sq40_a0 必须大于 0）")
 
     if "holdings" in payload:
         holdings, herrs = _clean_holdings(payload.get("holdings") or [])

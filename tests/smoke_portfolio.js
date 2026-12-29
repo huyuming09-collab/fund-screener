@@ -80,6 +80,8 @@ renderFixture('main');
 const tabs = html.match(/<nav class="tabs"[\s\S]*?<\/nav>/);
 chk('顶部只保留 3 个页签', tabs && (tabs[0].match(/class="tab(?: active)?"/g) || []).length === 3);
 chk('主区只有 3 个顶层 pane', (html.match(/<section class="pane/g) || []).length === 3);
+const mainSettings = htmlOf('secSettings');
+chk('经典夹具设置仍默认 classic 且保留原 U 输入', mainSettings.includes('id="setDcaMode"') && mainSettings.includes('value="classic" selected') && mainSettings.includes('id="setU"'));
 const overview = htmlOf('secOverview');
 chk('总览显示「权益类（按桶）」', overview.includes('权益类（按桶）'));
 chk('总览注明按桶口径与模拟记账', overview.includes('按桶归类，未穿透基金持仓') && overview.includes('不会向基金公司下单'));
@@ -152,5 +154,34 @@ const waitSignals = htmlOf('secSignals');
 chk('未设 A0 信号显示待设基数而非买入', waitSignals.includes('待设每份基数') && !waitSignals.includes('本周参考买 0 份') && !/<div class="do-amt"><b>¥0<\/b>/.test(waitSignals));
 const waitPlans = htmlOf('secPlans');
 chk('未设 A0 计划显示金额未算', waitPlans.includes('待设每份基数') && waitPlans.includes('金额未算') && !waitPlans.includes('¥0.00'));
+
+// 3) SQ40（按参与只数 N 定每只基数）：规则行、设置卡片与预览可见；默认 classic 不受影响
+renderFixture('sq40');
+const sqPlans = htmlOf('secPlans');
+const sqSettings = htmlOf('secSettings');
+chk('SQ40 计划规则行显示 N/每只基数与十元取整口径',
+  sqPlans.includes('SQ40 · 每只每份 U') && sqPlans.includes('参与 5 只（N=5，每月首周锁定）')
+  && sqPlans.includes('每只每月 1 份基数') && sqPlans.includes('0.4%×A0÷√N'));
+chk('SQ40 设置卡片暴露规则选择与固定基准 A0 输入',
+  sqSettings.includes('id="setDcaMode"') && sqSettings.includes('value="sq40" selected')
+  && sqSettings.includes('id="setSq40A0"') && sqSettings.includes('value="56993"')
+  && sqSettings.includes('id="setPreviewSq40"'));
+chk('SQ40 预览按 N=5 与固定 A0 计算基数、周每份 U 与档位',
+  sqSettings.includes('N=5（参与 5 只') && sqSettings.includes('每只每月 1 份基数 ¥101.95')
+  && sqSettings.includes('周每份 U ¥23.53') && sqSettings.includes('5 份 ¥120') && sqSettings.includes('1 份 ¥20'));
+chk('SQ40 计划本周金额来自 10 元取整档位而不是 0 元',
+  sqPlans.includes('¥70') || sqPlans.includes('¥30') || sqPlans.includes('¥50') || sqPlans.includes('¥120'));
+
+// 4) SQ40 未设固定 A0：必须等待而非显示 0 元可买
+renderFixture('sq40wait');
+const sqWaitOverview = htmlOf('secOverview');
+const sqWaitSignals = htmlOf('secSignals');
+const sqWaitPlans = htmlOf('secPlans');
+chk('SQ40 未设 A0 总览给出去填固定 A0 的入口',
+  sqWaitOverview.includes('SQ40 已开启，还没设置固定基准 A0') && sqWaitOverview.includes('去填固定 A0'));
+chk('SQ40 未设 A0 信号显示待设固定基准 A0 而非可买金额',
+  sqWaitSignals.includes('待设固定基准 A0') && !sqWaitSignals.includes('本周参考买 0 份'));
+chk('SQ40 未设 A0 计划显示待设固定基准 A0 且不出现 0 元金额',
+  sqWaitPlans.includes('待设固定基准 A0') && !sqWaitPlans.includes('¥0.00'));
 
 console.log('SMOKE PASS: ' + checks + ' checks');

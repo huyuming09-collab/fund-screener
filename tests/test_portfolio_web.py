@@ -105,7 +105,25 @@ def _fixture():
         "state": st2,
         "view": pa.build_view(st2, market, quotes, today=ASOF),
     }
-    return {"main": main, "wait": wait}
+    # SQ40 夹具：在经典夹具上补 4 只 ammo_index 计划 → 参与 N=5（h4/IDX10 + 4 只新计划）
+    sq_state = copy.deepcopy(st)
+    for i, (hid, code, idx) in enumerate([
+        ("h7", "025501", "IDX03"),
+        ("h8", "025502", "IDX04"),
+        ("h9", "025503", "IDX12"),
+        ("h10", "025504", "IDX14"),
+    ], start=5):
+        sq_state["holdings"].append(_fund(hid, code, f"SQ40定投{i}", "ammo_index", idx, 10.0))
+        sq_state["plans"].append(_plan(f"p{i}", hid, idx))
+        quotes[code] = _quote(code, ASOF, 1.0)
+    sq_state["settings"]["dca_mode"] = "sq40"
+    sq_state["settings"]["sq40_a0"] = 56993.0
+    sq40 = {"state": sq_state, "view": pa.build_view(sq_state, market, quotes, today=ASOF)}
+
+    sq_wait_state = copy.deepcopy(sq_state)
+    sq_wait_state["settings"]["sq40_a0"] = 0.0
+    sq40wait = {"state": sq_wait_state, "view": pa.build_view(sq_wait_state, market, quotes, today=ASOF)}
+    return {"main": main, "wait": wait, "sq40": sq40, "sq40wait": sq40wait}
 
 
 def test_portfolio_frontend_smoke(tmp_path):
