@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """持仓与定投参考模块（fundscorer/portfolio_account.py）纯逻辑测试。"""
 from __future__ import annotations
 
@@ -58,7 +58,8 @@ def mk_state(holdings, plans=None, *, a0=100000.0, **settings):
 
 
 def mk_plan(pid, hid, idx, source="external", ammo=None, active=True, start_asof="2026-12-18",
-            exec_mode="legacy", custom_freq=None, custom_amount=None):
+            exec_mode="legacy", custom_freq=None, custom_amount=None,
+            custom_weekday=None, custom_monthday=None):
     p = {"id": pid, "holding_id": hid, "index_code": idx, "source": source,
          "ammo_holding_id": ammo, "active": active, "start_asof": start_asof,
          "created_at": "2026-12-25T00:00:00+00:00", "note": ""}
@@ -68,6 +69,10 @@ def mk_plan(pid, hid, idx, source="external", ammo=None, active=True, start_asof
         p["exec_mode"] = "custom"
         p["custom_freq"] = custom_freq or "weekly"
         p["custom_amount"] = custom_amount if custom_amount is not None else 0.0
+        if custom_weekday is not None:
+            p["custom_weekday"] = custom_weekday
+        if custom_monthday is not None:
+            p["custom_monthday"] = custom_monthday
     return p
 
 
@@ -1183,47 +1188,83 @@ def test_custom_weekly_amount_is_used_instead_of_reference_and_ignores_tier():
     assert pv2["custom_amount"] == 500.0 and pv2["week_status"] == "bought"
 
 
-def test_custom_biweekly_and_monthly_schedule():
-    # 每两周：从 2026-12-25 起，01-01 投、01-08 不投、01-15 投
+def test_custom_daily_schedule_and_idempotency():
     st = mk_state(
-        [fund_h("hb", "025497", "ammo_index", 0.0, "IDX1")],
-        [mk_plan("pb", "hb", "IDX1", start_asof="2026-12-25", exec_mode="custom",
-                 custom_freq="biweekly", custom_amount=300)],
+        [fund_h("hd", "025497", "ammo_index", 0.0, "IDX1")],
+        [mk_plan("pd", "hd", "IDX1", start_asof="2026-12-17", exec_mode="custom",
+                 custom_freq="daily", custom_amount=100)],
     )
-    q = {"025497": quote("025497", [("2027-01-04", 1.0), ("2027-01-11", 1.0), ("2027-01-18", 1.0)])}
-    bought_weeks = []
-    for day in ("2027-01-01", "2027-01-08", "2027-01-15"):
-        before = len(st["trades"])
-        m = mk_market(mk_idx("IDX1", "行业", 50.0, vdate=day), asof=day)
-        st, _ = pa.process_week(st, m, q)
-        if len(st["trades"]) > before:
-            bought_weeks.append(st["trades"][-1]["meta"]["week"])
-        if day == "2027-01-08":
-            pv = pa.build_view(st, m, q)["plans"][0]
-            assert pv["week_status"] == "not_due" and pv["week_label"] == "未到定投周期"
-    assert bought_weeks == ["2027-01-01", "2027-01-15"]
-    assert all(t["amount"] == 300.0 for t in st["trades"])
+    q = {"025497": quote("025497", [("2026-12-18", 1.0), ("2026-12-21", 1.0)])}
+    m = mk_market(mk_idx("IDX1", "行业", 50.0), asof=ASOF)
+    # 开始日当天不买；之后每个自然日触发一次
+    st, _ = pa.process_week(st, m, q, today="2026-12-17")
+    assert st["trades"] == []
+    st, _ = pa.process_week(st, m, q, today="2026-12-18")
+    assert len(st["trades"]) == 1
+    assert st["trades"][0]["meta"]["schedule_date"] == "2026-12-18"
+    st, events2 = pa.process_week(st, m, q, today="2026-12-18")
+    assert len(st["trades"]) == 1 and events2 == []
+    pv = pa.build_view(st, m, q, today="2026-12-18")["plans"][0]
+    assert pv["custom_schedule_label"] == "每日" and pv["week_status"] == "bought"
+    assert pv["next_due"] == "2026-12-19"
+    st, _ = pa.process_week(st, m, q, today="2026-12-21")
+    assert len(st["trades"]) == 2
+    assert st["trades"][-1]["meta"]["schedule_date"] == "2026-12-21"
+    assert all(t["amount"] == 100.0 for t in st["trades"])
 
-    # 每月：01-01 投一次；01-08 本月已投不再买；02-05 下一月再投
-    stm = mk_state(
-        [fund_h("hm", "025498", "ammo_index", 0.0, "IDX2")],
-        [mk_plan("pm", "hm", "IDX2", start_asof="2026-12-18", exec_mode="custom",
-                 custom_freq="monthly", custom_amount=800)],
-    )
-    qm = {"025498": quote("025498", [("2027-01-04", 1.0), ("2027-01-11", 1.0), ("2027-02-08", 1.0)])}
-    weeks = []
-    for day in ("2027-01-01", "2027-01-08", "2027-02-05"):
-        before = len(stm["trades"])
-        m = mk_market(mk_idx("IDX2", "行业", 50.0, vdate=day), asof=day)
-        stm, _ = pa.process_week(stm, m, qm)
-        if len(stm["trades"]) > before:
-            weeks.append(stm["trades"][-1]["meta"]["week"])
-        if day == "2027-01-08":
-            pv = pa.build_view(stm, m, qm)["plans"][0]
-            assert pv["week_status"] == "done_period" and pv["week_label"] == "本月已投"
-            assert pv["due"] is False
-    assert weeks == ["2027-01-01", "2027-02-05"]
-    assert all(t["amount"] == 800.0 for t in stm["trades"])
+
+def test_custom_weekly_weekday_and_monthly_day_schedule():
+    # 每周选周几：2026-12-17 是周四；开始日当天不投，12-24 才第一次
+    pwk = mk_plan("pwk", "hwk", "IDX1", start_asof="2026-12-17", exec_mode="custom",
+                  custom_freq="weekly", custom_amount=300, custom_weekday=4)
+    st = mk_state([fund_h("hwk", "025497", "ammo_index", 0.0, "IDX1")], [pwk])
+    q = {"025497": quote("025497", [("2026-12-18", 1.0), ("2026-12-25", 1.0)])}
+    m = mk_market(mk_idx("IDX1", "行业", 50.0), asof=ASOF)
+    st, _ = pa.process_week(st, m, q, today="2026-12-17")
+    st, _ = pa.process_week(st, m, q, today="2026-12-23")
+    assert st["trades"] == []
+    pv = pa.build_view(st, m, q, today="2026-12-23")["plans"][0]
+    assert pv["custom_schedule_label"] == "每周四" and pv["week_status"] == "not_due"
+    assert pv["next_due"] == "2026-12-24"
+    st, _ = pa.process_week(st, m, q, today="2026-12-24")
+    assert len(st["trades"]) == 1
+    assert st["trades"][0]["meta"]["schedule_date"] == "2026-12-24"
+    assert st["trades"][0]["date"] == "2026-12-25" and st["trades"][0]["amount"] == 300.0
+    pv = pa.build_view(st, m, q, today="2026-12-24")["plans"][0]
+    assert pv["week_status"] == "bought" and pv["next_due"] == "2026-12-31"
+
+    # 每月选几号：12-15 投一次；2027-01-10 仍显示上期已投、下一期 01-15；01-15 再投
+    pm = mk_plan("pm", "hm", "IDX2", start_asof="2026-12-10", exec_mode="custom",
+                 custom_freq="monthly", custom_amount=800, custom_monthday=15)
+    stm = mk_state([fund_h("hm", "025498", "ammo_index", 0.0, "IDX2")], [pm])
+    qm = {"025498": quote("025498", [("2026-12-16", 1.0), ("2027-01-18", 1.0)])}
+    mm = mk_market(mk_idx("IDX2", "行业", 50.0), asof=ASOF)
+    stm, _ = pa.process_week(stm, mm, qm, today="2026-12-14")
+    assert stm["trades"] == []
+    pv = pa.build_view(stm, mm, qm, today="2026-12-14")["plans"][0]
+    assert pv["custom_schedule_label"] == "每月15号" and pv["week_status"] == "not_due"
+    assert pv["next_due"] == "2026-12-15"
+    stm, _ = pa.process_week(stm, mm, qm, today="2026-12-15")
+    assert len(stm["trades"]) == 1
+    assert stm["trades"][0]["meta"]["schedule_date"] == "2026-12-15"
+    assert stm["trades"][0]["date"] == "2026-12-16"
+    pv = pa.build_view(stm, mm, qm, today="2027-01-10")["plans"][0]
+    assert pv["week_status"] == "bought" and pv["next_due"] == "2027-01-15"
+    stm, _ = pa.process_week(stm, mm, qm, today="2027-01-15")
+    assert len(stm["trades"]) == 2
+    assert stm["trades"][-1]["meta"]["schedule_date"] == "2027-01-15"
+    assert stm["trades"][-1]["date"] == "2027-01-18"
+
+    # 29/30/31 号：没有该日的月份顺延到月末
+    pe = mk_plan("pe", "hm", "IDX2", start_asof="2026-12-10", exec_mode="custom",
+                 custom_freq="monthly", custom_amount=100, custom_monthday=31)
+    assert pa._custom_occurrence(pe, "2027-02-28").isoformat() == "2027-02-28"
+    assert pa._custom_occurrence(pe, "2027-02-27").isoformat() == "2027-01-31"
+    assert pa._custom_schedule_label(pe) == "每月31号"
+    # 旧每两周：落盘为每周，缺省周五
+    legacy = {"exec_mode": "custom", "custom_freq": "biweekly", "custom_amount": 100,
+              "start_asof": "2026-12-18"}
+    assert pa._custom_freq(legacy) == "weekly" and pa._custom_schedule_label(legacy) == "每周五"
 
 
 def test_custom_missing_config_waits_for_setup_and_stale_valuation_still_buys():
@@ -1299,10 +1340,10 @@ def test_merge_editable_custom_plan_validation():
     assert p["exec_mode"] == "custom" and p["custom_freq"] == "monthly"
     assert p["custom_amount"] == 1234.56
 
-    bad_freq = mk_plan("p2", "h1", "IDX1", exec_mode="custom", custom_freq="daily",
+    bad_freq = mk_plan("p2", "h1", "IDX1", exec_mode="custom", custom_freq="yearly",
                        custom_amount=100)
     _, errs_f = pa.merge_editable(base, {"holdings": holdings, "plans": [bad_freq]})
-    assert any("周期无效" in e and "每周" in e for e in errs_f)
+    assert any("周期无效" in e and "每日" in e and "每周" in e for e in errs_f)
     bad_amt = mk_plan("p3", "h1", "IDX1", exec_mode="custom", custom_freq="weekly",
                       custom_amount=-1)
     _, errs_a = pa.merge_editable(base, {"holdings": holdings, "plans": [bad_amt]})
@@ -1315,3 +1356,54 @@ def test_merge_editable_custom_plan_validation():
     blank = mk_plan("p5", "h1", "IDX1", exec_mode="custom", custom_freq="weekly", custom_amount=None)
     merged_b, errs_b = pa.merge_editable(base, {"holdings": holdings, "plans": [blank]})
     assert errs_b == [] and merged_b["plans"][0]["custom_amount"] == 0.0
+
+
+def test_custom_plan_for_active_fund_and_schedule_validation():
+    holdings = [fund_h("ha", "110015", "ammo_active", 0.0, None, name="主动权益A")]
+    base = mk_state(holdings, [])
+    good = mk_plan("pa", "ha", "", start_asof="2026-12-10", exec_mode="custom",
+                   custom_freq="monthly", custom_amount=200, custom_monthday=15)
+    merged, errs = pa.merge_editable(base, {"holdings": holdings, "plans": [good]})
+    assert errs == []
+    assert merged["plans"][0]["holding_id"] == "ha"
+    assert merged["plans"][0]["index_code"] == ""
+    assert merged["plans"][0]["custom_monthday"] == 15
+    q = {"110015": quote("110015", [("2026-12-16", 2.0)])}
+    m = {"asof": ASOF, "generated_at": ASOF + "T18:00:00+08:00", "indices": {}}
+    st, events = pa.process_week(merged, m, q, today="2026-12-15")
+    assert len(st["trades"]) == 1
+    t = st["trades"][0]
+    assert t["kind"] == "dca_custom" and t["amount"] == 200.0 and t["nav"] == 2.0
+    assert t["meta"]["index_code"] == "" and t["meta"]["schedule_date"] == "2026-12-15"
+    pv = pa.build_view(st, m, q, today="2026-12-15")["plans"][0]
+    assert pv["holding_bucket"] == "ammo_active"
+    assert pv["index_name"] == "主动权益·无估值信号"
+    assert pv["week_status"] == "bought" and pv["next_due"] == "2027-01-15"
+
+    # 主动权益不能走旧的估值分位定投；旧档位/参考金额仍展示
+    bad_legacy = mk_plan("pl", "ha", "", exec_mode="legacy")
+    _, errs_l = pa.merge_editable(base, {"holdings": holdings, "plans": [bad_legacy]})
+    assert any("主动权益基金只能设自定义定投" in e for e in errs_l)
+    bad_wd = mk_plan("pw", "ha", "", exec_mode="custom", custom_freq="weekly",
+                     custom_amount=100, custom_weekday=8)
+    _, errs_w = pa.merge_editable(base, {"holdings": holdings, "plans": [bad_wd]})
+    assert any("每周几无效" in e for e in errs_w)
+    bad_md = mk_plan("pm", "ha", "", exec_mode="custom", custom_freq="monthly",
+                     custom_amount=100, custom_monthday=32)
+    _, errs_m = pa.merge_editable(base, {"holdings": holdings, "plans": [bad_md]})
+    assert any("每月几号无效" in e for e in errs_m)
+    # 同一只主动基金只能有一个进行中计划
+    good2 = mk_plan("pa2", "ha", "", start_asof="2026-12-10", exec_mode="custom",
+                    custom_freq="weekly", custom_amount=100, custom_weekday=5)
+    _, errs_dup = pa.merge_editable(base, {"holdings": holdings, "plans": [good, good2]})
+    assert any("同一只主动权益基金" in e for e in errs_dup)
+    # 同一基金代码即使录成了两条持仓（历史上出现过重复行），也不能各建一个计划
+    holdings_same_code = [
+        fund_h("ha", "110015", "ammo_active", 0.0, None, name="主动权益A"),
+        fund_h("ha_other", "110015", "ammo_active", 0.0, None, name="主动权益A"),
+    ]
+    base_same_code = mk_state(holdings_same_code, [])
+    good_other = mk_plan("pa3", "ha_other", "", start_asof="2026-12-10", exec_mode="custom",
+                         custom_freq="weekly", custom_amount=100, custom_weekday=5)
+    _, errs_dup_code = pa.merge_editable(base_same_code, {"holdings": holdings_same_code, "plans": [good, good_other]})
+    assert any("同一只主动权益基金" in e for e in errs_dup_code)

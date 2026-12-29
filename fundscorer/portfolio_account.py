@@ -89,8 +89,12 @@ SQ40_ALPHA = 0.004                   # 每只每月每份基数 = A0 × 0.4% ÷ 
 SQ40_N_MIN = 3
 SQ40_N_MAX = 8
 # 自定义定投计划（2026-12-29 用户定）：档位/基数/参考金额只展示，实际按计划自己的周期和金额自动记账。
-CUSTOM_FREQS = ("weekly", "biweekly", "monthly")
-CUSTOM_FREQ_LABELS = {"weekly": "每周", "biweekly": "每两周", "monthly": "每月"}
+# 2026-12-29 晚用户再定：周期=每日 / 每周（选周几）/ 每月（选几号），去掉「每两周」。
+CUSTOM_FREQS = ("daily", "weekly", "monthly")
+CUSTOM_FREQ_LABELS = {"daily": "每日", "weekly": "每周", "monthly": "每月"}
+CUSTOM_WEEKDAY_LABELS = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+CUSTOM_WEEKDAY_DEFAULT = 5            # 旧 weekly 记录没有周几：沿用原来每周五数据周的节奏
+CUSTOM_MONTHDAY_DEFAULT = 1           # 旧 monthly 记录没有几号：默认每月 1 号
 CUSTOM_AMOUNT_MIN = 1.0
 CUSTOM_AMOUNT_MAX = 10000000.0
 MAX_STALE_DAYS = 10                  # 估值数据超过 10 天不出信号
@@ -391,35 +395,130 @@ def _custom_configured(plan: dict) -> bool:
     return _plan_is_custom(plan) and _custom_amount(plan) > 0
 
 
-def _custom_due(plan: dict, asof: str, processed: dict | None = None) -> bool:
-    """本周是否到自定义定投日（严格按数据周 asof，不追溯创建当周）。
+def _custom_weekday(plan: dict) -> int:
+    try:
+        wd = int(plan.get("custom_weekday"))
+    except (TypeError, ValueError):
+        wd = CUSTOM_WEEKDAY_DEFAULT
+    return wd if 1 <= wd <= 7 else CUSTOM_WEEKDAY_DEFAULT
 
-    weekly=每个数据周；biweekly=相对 start_asof 每隔一个自然周（数据周缺失不改变锚点）；
-    monthly=start_asof 之后每个自然月首个被处理的数据周（不补当月更早的周），成功买入/已记账后当月不再买。
+
+def _custom_monthday(plan: dict) -> int:
+    try:
+        md = int(plan.get("custom_monthday"))
+    except (TypeError, ValueError):
+        md = CUSTOM_MONTHDAY_DEFAULT
+    return md if 1 <= md <= 31 else CUSTOM_MONTHDAY_DEFAULT
+
+
+def _custom_schedule_label(plan: dict) -> str:
+    """页面/消息里展示的完整周期：每日 / 每周四 / 每月15号。"""
+    freq = _custom_freq(plan)
+    if freq == "daily":
+        return "每日"
+    if freq == "weekly":
+        return "每" + CUSTOM_WEEKDAY_LABELS[_custom_weekday(plan)]
+    return f"每月{_custom_monthday(plan)}号"
+
+
+def _custom_occurrence(plan: dict, run_date: str | _dt.date | None) -> _dt.date | None:
+    """最近一个已到的定投日（不超过 run_date，且必须晚于开始日 start_asof）。
+
+    daily=run_date 当天；weekly=最近一个选定的星期几；monthly=本月选定几号（没有则算月末），
+    若本月几号还没到就取上月几号。计划创建当天（start_asof）即使是定投日也不投，下一次才生效。
     """
     if not _custom_configured(plan):
-        return False
+        return None
     d_start = _as_date(plan.get("start_asof"))
-    d_asof = _as_date(asof)
-    if not d_start or not d_asof or d_asof <= d_start:
-        return False
+    d_run = _as_date(run_date)
+    if not d_start or not d_run or d_run <= d_start:
+        return None
     freq = _custom_freq(plan)
-    days = (d_asof - d_start).days
+    if freq == "daily":
+        occ = d_run
+    elif freq == "weekly":
+        occ = d_run - _dt.timedelta(days=(d_run.isoweekday() - _custom_weekday(plan)) % 7)
+    else:
+        md = _custom_monthday(plan)
+        y, m = d_run.year, d_run.month
+        occ = _dt.date(y, m, min(md, calendar.monthrange(y, m)[1]))
+        if occ > d_run:
+            if m == 1:
+                y, m = y - 1, 12
+            else:
+                m -= 1
+            occ = _dt.date(y, m, min(md, calendar.monthrange(y, m)[1]))
+    return occ if occ > d_start else None
+
+
+def _custom_next_due(plan: dict, after_date: str | _dt.date | None) -> _dt.date | None:
+    """严格晚于 after_date 的下一个定投日（仅用于未到期/尚未生效时的提示）。"""
+    if not _custom_configured(plan):
+        return None
+    d_after = _as_date(after_date)
+    d_start = _as_date(plan.get("start_asof")) or d_after
+    if not d_after or not d_start:
+        return None
+    freq = _custom_freq(plan)
+    if freq == "daily":
+        return max(d_after, d_start) + _dt.timedelta(days=1)
     if freq == "weekly":
-        return True
-    if freq == "biweekly":
-        weeks = days // 7
-        return weeks >= 1 and weeks % 2 == 1
-    # monthly：同一自然月成功买过一次就不再买（失败/待净值/弹药不足的周不写 bought，可继续重试）
-    if (d_asof.year, d_asof.month) == (d_start.year, d_start.month):
+        base = max(d_after, d_start) + _dt.timedelta(days=1)
+        return base + _dt.timedelta(days=(_custom_weekday(plan) - base.isoweekday()) % 7)
+    md = _custom_monthday(plan)
+    y, m = d_after.year, d_after.month
+    for _ in range(24):
+        occ = _dt.date(y, m, min(md, calendar.monthrange(y, m)[1]))
+        if occ > d_after and occ > d_start:
+            return occ
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return None
+
+
+def _custom_due(plan: dict, run_date: str | _dt.date | None,
+                processed: dict | None = None) -> bool:
+    """run_date 时这一期是否还没处理过（同一期只买一次，补记/失败按 occurrence 键幂等）。
+
+    每个已到定投日存一条 processed[pid][YYYY-MM-DD]（YYYY-MM-DD=定投日，不一定是数据周 asof）；
+    自然月内若旧记录已按 data-week 买过（升级前遗留），也不再买。
+    """
+    occ = _custom_occurrence(plan, run_date)
+    if occ is None:
         return False
-    for key, detail in (processed or {}).items():
-        if not isinstance(detail, dict) or detail.get("action") != "bought":
-            continue
-        dk = _as_date(key)
-        if dk and dk.year == d_asof.year and dk.month == d_asof.month:
-            return False
+    p_proc = processed or {}
+    if occ.isoformat() in p_proc:
+        return False
+    if _custom_freq(plan) == "monthly":
+        for key, detail in p_proc.items():
+            if not isinstance(detail, dict) or detail.get("action") != "bought":
+                continue
+            dk = _as_date(key)
+            if dk and (dk.year, dk.month) == (occ.year, occ.month):
+                return False
     return True
+
+
+def _custom_period_detail(plan: dict, processed: dict | None,
+                          run_date: str | _dt.date | None) -> tuple[str | None, dict | None]:
+    """返回（本期键，处理记录）。含旧 monthly 按数据周存键的兼容读取。"""
+    occ = _custom_occurrence(plan, run_date)
+    if occ is None:
+        return None, None
+    key = occ.isoformat()
+    p_proc = processed or {}
+    detail = p_proc.get(key)
+    if detail is not None:
+        return key, detail
+    if _custom_freq(plan) == "monthly":
+        for k, dd in p_proc.items():
+            if not isinstance(dd, dict) or dd.get("action") != "bought":
+                continue
+            dk = _as_date(k)
+            if dk and (dk.year, dk.month) == (occ.year, occ.month):
+                return str(k), dd
+    return key, None
 
 
 # --------------------------------------------------------------------------- SQ40：按参与只数 N 定基数
@@ -1126,15 +1225,19 @@ def _buy_trigger_or_sell_trigger_updates(state: dict, market: dict, quotes: dict
                 )
 
 
-def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple[dict, list[str]]:
+def process_week(state: dict, market: dict, quotes: dict | None = None,
+                 today: _dt.date | str | None = None) -> tuple[dict, list[str]]:
     """同步一周数据时调用：更新卖出计划状态 + 定投计划自动加仓（每周只记一次，可撤销）。
 
     幂等：同一数据基准日（market['asof']）下已处理过的计划不会重复记账。
+    today：自定义日历周期（每日/每周几/每月几号）用的运行日；不传时退回数据周 asof（兼容旧测试/脚本）。
+    旧 SQ40 按数据周的逻辑仍只看 asof。
     """
     events: list[str] = []
     if not market or not market.get("asof"):
         return state, events
     asof = market["asof"]
+    run_date = _as_date(today) or _as_date(asof)
     indices = market.get("indices") or {}
     state.setdefault("holdings", [])
     state.setdefault("plans", [])
@@ -1206,16 +1309,20 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
             if not _custom_configured(plan):
                 continue
             p_proc = processed.setdefault(pid, {})
-            if asof in p_proc:
+            occ = _custom_occurrence(plan, run_date)
+            if occ is None:
                 continue
-            if not _custom_due(plan, asof, p_proc):
+            period_key = occ.isoformat()
+            if period_key in p_proc:
+                continue
+            if not _custom_due(plan, run_date, p_proc):
                 continue
             freq = _custom_freq(plan)
-            freq_label = CUSTOM_FREQ_LABELS[freq]
+            freq_label = _custom_schedule_label(plan)
             requested_amount = _custom_amount(plan)
             amount = requested_amount
             source = plan.get("source") if plan.get("source") in ("ammo", "external") else "external"
-            idx_name = (idx or {}).get("name") or code
+            idx_name = (idx or {}).get("name") or h.get("name") or code
             p_ref = idx.get("comp_pct") if idx and is_fresh(idx, asof) else None
             pv_ref = _num(p_ref) if p_ref is not None else None
             k_ref = buy_tier(pv_ref) if pv_ref is not None else 0
@@ -1224,30 +1331,34 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
             if source == "ammo":
                 cash_total = _bucket_amount(state, quotes, "ammo_cash")
                 if cash_total <= 0:
-                    p_proc[asof] = {
+                    p_proc[period_key] = {
                         "action": "skipped_no_ammo", "custom": True, "k": k_ref,
                         "p": round(pv_ref, 2) if pv_ref is not None else None,
                         "raw": requested_amount, "custom_amount": requested_amount,
-                        "custom_freq": freq, "amount": round(requested_amount, 2), "at": now_iso(),
+                        "custom_freq": freq, "schedule_date": period_key,
+                        "amount": round(requested_amount, 2), "at": now_iso(),
                     }
-                    events.append(f"{h.get('name', hid)} 自定义定投：弹药·债券基金不足，本周（{asof}）未自动买入")
+                    events.append(f"{h.get('name', hid)} 自定义定投：弹药·债券基金不足，本期（{period_key}）未自动买入")
                     continue
                 if amount > cash_total + 1e-9:
                     amount = round(cash_total, 2)
                     partial = True
                 ammo_changes = _plan_ammo_deduction(state, quotes, amount, plan.get("ammo_holding_id"))
                 if not ammo_changes:
-                    p_proc[asof] = {
+                    p_proc[period_key] = {
                         "action": "skipped_no_ammo", "custom": True, "k": k_ref,
                         "p": round(pv_ref, 2) if pv_ref is not None else None,
                         "raw": requested_amount, "custom_amount": requested_amount,
-                        "custom_freq": freq, "amount": round(requested_amount, 2), "at": now_iso(),
+                        "custom_freq": freq, "schedule_date": period_key,
+                        "amount": round(requested_amount, 2), "at": now_iso(),
                     }
-                    events.append(f"{h.get('name', hid)} 自定义定投：没有可扣款的弹药·债券基金持仓，本周未自动买入")
+                    events.append(f"{h.get('name', hid)} 自定义定投：没有可扣款的弹药·债券基金持仓，本期（{period_key}）未自动买入")
                     continue
-            exec_pair = get_exec_nav((quotes or {}).get(str(h.get("code") or "")), asof)
+            # 自定义计划按「定投日当天（节假日顺延到下一净值日）」成交；SQ40 仍按信号日下一净值日。
+            exec_ref = (occ - _dt.timedelta(days=1)).isoformat()
+            exec_pair = get_exec_nav((quotes or {}).get(str(h.get("code") or "")), exec_ref)
             if exec_pair is None:
-                continue  # 等信号日之后的第一条净值公布后再记账；下周/重新同步仍可处理
+                continue  # 等这一期第一条净值公布后再记账；重新同步仍可处理同一期
             nav_date, nav = exec_pair
             shares_buy = amount / nav
             changes: list[dict] = [{
@@ -1271,6 +1382,7 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
                 "meta": {
                     "plan_id": pid,
                     "week": asof,
+                    "schedule_date": period_key,
                     "index_code": code,
                     "exec_mode": "custom",
                     "custom_freq": freq,
@@ -1295,10 +1407,11 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
                 "reverted_at": None,
             }
             state["trades"].append(trade)
-            p_proc[asof] = {
+            p_proc[period_key] = {
                 "action": "bought",
                 "custom": True,
                 "custom_freq": freq,
+                "schedule_date": period_key,
                 "custom_amount": round(requested_amount, 2),
                 "k": k_ref,
                 "p": round(pv_ref, 2) if pv_ref is not None else None,
@@ -1312,7 +1425,7 @@ def process_week(state: dict, market: dict, quotes: dict | None = None) -> tuple
             part_txt = "（弹药不足，按可用金额部分买入）" if partial else ""
             src_txt = "弹药·债券基金" if source == "ammo" else "外部资金"
             events.append(
-                f"自定义定投记账：{h.get('name', hid)} 买入 {amount:.2f} 元（{freq_label}，"
+                f"自定义定投记账：{h.get('name', hid)} 买入 {amount:.2f} 元（{freq_label}，定投日 {period_key}，"
                 f"源：{src_txt}）@净值 {nav_date} {nav:.4f}{part_txt}"
             )
             continue
@@ -1713,8 +1826,10 @@ def _signal_for_index(state: dict, market: dict, quotes: dict | None, code: str,
     return out
 
 
-def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit: float) -> dict:
+def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit: float,
+               today: _dt.date | str | None = None) -> dict:
     asof = market.get("asof") or ""
+    run_date = _as_date(today) or _as_date(asof)
     indices = market.get("indices") or {}
     holdings = state.get("holdings") or []
     h = next((x for x in holdings if x.get("id") == plan.get("holding_id")), None)
@@ -1724,22 +1839,35 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
     fresh = bool(idx) and p is not None and is_fresh(idx, asof)
     k = buy_tier(_num(p)) if fresh else 0
     amt = dca_amount(k, unit) if fresh else {"raw": 0.0, "amount": 0.0}
-    detail = ((state.get("processed") or {}).get(str(plan.get("id"))) or {}).get(asof)
+    is_custom = _plan_is_custom(plan)
+    freq = _custom_freq(plan) if is_custom else ""
+    custom_amt = _custom_amount(plan) if is_custom else 0.0
+    nextd = _custom_next_due(plan, run_date) if is_custom else None
+    p_proc = (state.get("processed") or {}).get(str(plan.get("id"))) or {}
+    occ = _custom_occurrence(plan, run_date) if is_custom else None
+    detail_key = occ.isoformat() if occ else None
+    detail = None
+    if is_custom:
+        if _custom_configured(plan):
+            detail_key, detail = _custom_period_detail(plan, p_proc, run_date)
+    else:
+        detail = p_proc.get(asof)
     trade = None
     reverted = False
     if detail and detail.get("trade_id"):
         trade = next((t for t in state.get("trades") or [] if t.get("id") == detail["trade_id"]), None)
         reverted = bool(trade and trade.get("reverted"))
-    is_custom = _plan_is_custom(plan)
-    freq = _custom_freq(plan) if is_custom else ""
-    custom_amt = _custom_amount(plan) if is_custom else 0.0
+    holding_bucket = (h or {}).get("bucket") or ""
+    schedule_label = _custom_schedule_label(plan) if is_custom else ""
     out = {
         "id": plan.get("id"),
         "holding_id": plan.get("holding_id"),
         "fund_name": (h or {}).get("name") or "（持仓已删除）",
         "fund_code": (h or {}).get("code") or "",
+        "holding_bucket": holding_bucket,
         "index_code": code,
-        "index_name": (idx or {}).get("name") or code or "未绑定",
+        "index_name": ((idx or {}).get("name") or code
+                       or ("主动权益·无估值信号" if holding_bucket == "ammo_active" else "未绑定")),
         "p": round(_num(p), 2) if p is not None else None,
         "valuation_date": (idx or {}).get("valuation_date") or "",
         "fresh": fresh,
@@ -1752,6 +1880,7 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         "active": bool(plan.get("active", True)),
         "start_asof": plan.get("start_asof") or "",
         "week": asof,
+        "period": detail_key or "",
         "processed": detail,
         "week_status": "",
         "week_label": "",
@@ -1759,8 +1888,12 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         "exec_mode": "custom" if is_custom else "legacy",
         "custom_freq": freq,
         "custom_freq_label": CUSTOM_FREQ_LABELS.get(freq, "") if is_custom else "",
+        "custom_schedule_label": schedule_label,
+        "custom_weekday": _custom_weekday(plan) if (is_custom and freq == "weekly") else 0,
+        "custom_monthday": _custom_monthday(plan) if (is_custom and freq == "monthly") else 0,
         "custom_amount": custom_amt,
         "custom_configured": (not is_custom) or custom_amt > 0,
+        "next_due": nextd.isoformat() if nextd else "",
         "due": False,
     }
     if not out["active"]:
@@ -1770,94 +1903,82 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
         return out
     d_start = _as_date(plan.get("start_asof"))
     d_asof = _as_date(asof)
-    if d_start and d_asof and d_asof <= d_start:
+    if is_custom:
+        if d_start and run_date and run_date <= d_start:
+            out["week_status"] = "pending_start"
+            out["week_label"] = "尚未到首个定投日"
+            if custom_amt > 0:
+                out["message"] = (f"计划开始于 {plan.get('start_asof')}；按自定义{schedule_label}定投（¥{custom_amt:g}/期），"
+                                  f"下一期 {out['next_due'] or '—'} 才开始自动检查/记账；档位、基数与参考金额只展示。")
+            else:
+                out["message"] = (f"计划开始于 {plan.get('start_asof')}；请点「修改」设置定投周期和每期金额，"
+                                  f"保存后从下一期（{out['next_due'] or '—'} 左右）开始自动检查。")
+            return out
+    elif d_start and d_asof and d_asof <= d_start:
         out["week_status"] = "pending_start"
         out["week_label"] = "下周生效"
-        if is_custom:
-            if custom_amt > 0:
-                out["message"] = (f"计划创建于 {plan.get('start_asof')}，不追溯创建当周；"
-                                  f"从下一数据周开始按自定义{CUSTOM_FREQ_LABELS[freq]}定投（¥{custom_amt:g}/期）"
-                                  f"自动检查/记账；档位、基数与参考金额只展示。")
-            else:
-                out["message"] = (f"计划创建于 {plan.get('start_asof')}，不追溯创建当周；"
-                                  f"请点「修改」设置定投周期和每期金额，保存后从下一数据周生效。")
-        else:
-            out["message"] = (f"计划创建于 {plan.get('start_asof')}，不追溯创建当周信号；"
-                              f"从下一数据周开始按估值分位自动检查。")
+        out["message"] = (f"计划创建于 {plan.get('start_asof')}，不追溯创建当周信号；"
+                          f"从下一数据周开始按估值分位自动检查。")
         return out
     if is_custom:
         if custom_amt <= 0:
             out["week_status"] = "needs_setup"
             out["week_label"] = "待设置周期/金额"
             out["message"] = ("自定义计划尚未设置定投周期和每期金额；档位、基数与参考金额仍照常展示，"
-                              "但不会自动买入。点「修改」设置后从下一数据周生效。")
+                              "但不会自动买入。点「修改」设置后按新周期生效。")
             return out
         if detail:
             act = detail.get("action")
+            period_txt = detail.get("schedule_date") or detail_key or asof
             if act == "bought":
                 actual_amt = _num(detail.get("amount"), custom_amt)
                 if reverted:
                     out["week_status"] = "undone"
                     out["week_label"] = "已撤销"
-                    out["message"] = (f"本周（{asof}）原本已按自定义计划买入 {actual_amt:.2f} 元"
-                                      f"（{CUSTOM_FREQ_LABELS[freq]}），后被撤销，不会再次自动买入。")
+                    out["message"] = (f"本期（{period_txt}）原本已按自定义计划买入 {actual_amt:.2f} 元"
+                                      f"（{schedule_label}），后被撤销，不会再次自动买入。")
                 else:
                     out["week_status"] = "bought"
                     out["week_label"] = "已自动记账"
-                    out["message"] = (f"本周（{asof}）已按自定义计划自动记账：买入 {actual_amt:.2f} 元"
-                                      f"（{CUSTOM_FREQ_LABELS[freq]}）@净值日 {detail.get('nav_date')}；"
+                    out["message"] = (f"本期（{period_txt}）已按自定义计划自动记账：买入 {actual_amt:.2f} 元"
+                                      f"（{schedule_label}）@净值日 {detail.get('nav_date')}；"
                                       f"参考档位 p={detail.get('p')}、{detail.get('k')} 份只展示。")
             elif act == "skipped_no_ammo":
                 out["week_status"] = "no_ammo"
                 out["week_label"] = "弹药不足未买"
-                out["message"] = (f"本周（{asof}）自定义定投 {custom_amt:.2f} 元（{CUSTOM_FREQ_LABELS[freq]}）触发，"
+                out["message"] = (f"本期（{period_txt}）自定义定投 {custom_amt:.2f} 元（{schedule_label}）触发，"
                                   f"但弹药·债券基金不足，未自动买入。")
             else:
                 out["week_status"] = "other"
                 out["week_label"] = "已处理"
                 out["message"] = str(detail)
             return out
-        p_proc = (state.get("processed") or {}).get(str(plan.get("id"))) or {}
-        due = _custom_due(plan, asof, p_proc)
+        due = _custom_due(plan, run_date, p_proc)
         out["due"] = due
         if not due:
-            bought_this_month = False
-            if freq == "monthly" and d_asof:
-                for key, dd in p_proc.items():
-                    if not isinstance(dd, dict) or dd.get("action") != "bought":
-                        continue
-                    dk = _as_date(key)
-                    if dk and (dk.year, dk.month) == (d_asof.year, d_asof.month):
-                        bought_this_month = True
-                        break
-            if bought_this_month:
-                out["week_status"] = "done_period"
-                out["week_label"] = "本月已投"
-                out["message"] = (f"本月（{asof[:7]}）已按自定义计划买入，剩余数据周不再投；"
-                                  f"档位、基数与参考金额只展示。")
-            else:
-                out["week_status"] = "not_due"
-                out["week_label"] = "未到定投周期"
-                out["message"] = (f"自定义计划为{CUSTOM_FREQ_LABELS[freq]}定投（¥{custom_amt:g}/期），"
-                                  f"本周（{asof}）未到定投周期，不自动买入。")
+            out["week_status"] = "not_due"
+            out["week_label"] = "未到定投日"
+            out["message"] = (f"自定义计划为{schedule_label}定投（¥{custom_amt:g}/期），下一期 {out['next_due'] or '—'}；"
+                              f"今天（{run_date.isoformat() if run_date else '—'}）未到定投日，不自动买入。")
             return out
+        period_txt = occ.isoformat() if occ else asof
         if out["source"] == "ammo" and _bucket_amount(state, quotes, "ammo_cash") <= 0:
             out["week_status"] = "no_ammo"
             out["week_label"] = "弹药不足"
-            out["message"] = (f"本周（{asof}）按自定义{CUSTOM_FREQ_LABELS[freq]}定投应投 ¥{custom_amt:g}，"
-                              f"但弹药·债券基金不足；本周不再自动重试，补足后下一数据周再检查"
-                              f"（当月已买过则等下一周期）。")
+            out["message"] = (f"本期（{period_txt}）按自定义{schedule_label}定投应投 ¥{custom_amt:g}，"
+                              f"但弹药·债券基金不足；本期不再自动重试，下一期再检查。")
             return out
-        exec_pair = get_exec_nav((quotes or {}).get(str(out["fund_code"])), asof)
+        exec_ref = (occ - _dt.timedelta(days=1)).isoformat() if occ else asof
+        exec_pair = get_exec_nav((quotes or {}).get(str(out["fund_code"])), exec_ref)
         if exec_pair is None:
             out["week_status"] = "pending_nav"
             out["week_label"] = "待净值"
-            out["message"] = (f"本周（{asof}）按自定义{CUSTOM_FREQ_LABELS[freq]}定投 ¥{custom_amt:g}，"
-                              f"等待信号日之后的基金净值公布后自动记账（档位、基数只展示）。")
+            out["message"] = (f"本期（{period_txt}）按自定义{schedule_label}定投 ¥{custom_amt:g}，"
+                              f"等待定投日之后的基金净值公布后自动记账（档位、基数只展示）。")
         else:
             out["week_status"] = "pending"
             out["week_label"] = "待记账"
-            out["message"] = (f"本周（{asof}）按自定义{CUSTOM_FREQ_LABELS[freq]}定投 ¥{custom_amt:g}，"
+            out["message"] = (f"本期（{period_txt}）按自定义{schedule_label}定投 ¥{custom_amt:g}，"
                               f"下次同步会自动记账（档位、基数只展示）。")
         return out
     if not idx:
@@ -1943,9 +2064,10 @@ def _plan_view(plan: dict, state: dict, market: dict, quotes: dict | None, unit:
 
 def build_view(state: dict, market: dict, quotes: dict | None,
                today: _dt.date | str | None = None) -> dict:
-    """生成页面所需全部视图（不改 state）。today 仅用于再平衡窗口；信号仍用数据基准日。"""
+    """生成页面所需全部视图（不改 state）。today 用于再平衡窗口与自定义定投周期；SQ40 信号仍用数据基准日。"""
     market = market or {"asof": "", "indices": {}, "generated_at": ""}
     asof = market.get("asof") or ""
+    run_date = _as_date(today) or _as_date(asof)
     indices = market.get("indices") or {}
     settings = default_settings()
     settings.update(state.get("settings") or {})
@@ -1953,7 +2075,7 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     uinfo = effective_unit_info(state, settings, asof, total=allocation.get("total"))
     unit = float(uinfo["unit"])
     rebal = rebalance_plan(state, allocation, quotes)
-    qwin = rebalance_window(asof, today=today)
+    qwin = rebalance_window(asof, today=run_date or today)
 
     warnings: list[str] = []
     # 缺净值
@@ -2012,7 +2134,8 @@ def build_view(state: dict, market: dict, quotes: dict | None,
         s.get("index_name") or "",
     ))
 
-    plan_views = [_plan_view(p, state, market, quotes, unit) for p in state.get("plans") or []]
+    plan_views = [_plan_view(p, state, market, quotes, unit, today=run_date)
+                  for p in state.get("plans") or []]
     held_index_codes = {str(h.get("index_code")) for h in state.get("holdings") or [] if h.get("index_code")}
     universe = [{
         "code": idx["code"], "name": idx.get("name") or idx["code"],
@@ -2028,6 +2151,7 @@ def build_view(state: dict, market: dict, quotes: dict | None,
     return {
         "data": {
             "asof": asof,
+            "today": run_date.isoformat() if run_date else "",
             "generated_at": market.get("generated_at") or "",
             "n_indices": len(indices),
         },
@@ -2108,7 +2232,7 @@ def _clean_plans(raw_items: list, holdings: list[dict]) -> tuple[list[dict], lis
     hmap = {h["id"]: h for h in holdings}
     out: list[dict] = []
     errs: list[str] = []
-    seen_active_idx: set[str] = set()
+    seen_active_keys: set[tuple[str, str]] = set()
     seen_ids: set[str] = set()
     for item in raw_items or []:
         if not isinstance(item, dict):
@@ -2121,23 +2245,35 @@ def _clean_plans(raw_items: list, holdings: list[dict]) -> tuple[list[dict], lis
         h = hmap.get(item.get("holding_id"))
         if h is None:
             continue  # 持仓被删 → 静默清理该计划
-        if h.get("bucket") != "ammo_index":
-            errs.append(f"定投计划只能绑定「弹药·已投指数」持仓：{h.get('name')}")
+        bucket = h.get("bucket")
+        if bucket not in ("ammo_index", "ammo_active"):
+            errs.append(f"定投计划只能绑定「弹药·已投指数」或「弹药·主动权益」持仓：{h.get('name')}")
             continue
-        ic = str(item.get("index_code") or h.get("index_code") or "").strip()
-        if not ic:
-            errs.append(f"定投计划需要绑定跟踪指数：{h.get('name')}")
-            continue
-        if h.get("index_code") and h.get("index_code") != ic:
-            errs.append(f"计划指数 {ic} 与持仓绑定指数 {h.get('index_code')} 不一致，请先修改持仓的跟踪指数")
-            continue
+        is_active_fund = bucket == "ammo_active"
+        ic = ""
+        if is_active_fund:
+            fcode = str(h.get("code") or "").strip()
+            active_key = ("a", fcode or ("h:" + str(h["id"])))   # 同一基金代码只允许一个进行中计划
+        else:
+            ic = str(item.get("index_code") or h.get("index_code") or "").strip()
+            if not ic:
+                errs.append(f"定投计划需要绑定跟踪指数：{h.get('name')}")
+                continue
+            if h.get("index_code") and h.get("index_code") != ic:
+                errs.append(f"计划指数 {ic} 与持仓绑定指数 {h.get('index_code')} 不一致，请先修改持仓的跟踪指数")
+                continue
+            active_key = ("i", ic)
         active = bool(item.get("active", True))
         if active:
-            if ic in seen_active_idx:
-                errs.append(f"同一指数 {ic} 只能有一个进行中的定投计划；请先暂停/删除重复计划")
+            if active_key in seen_active_keys:
+                if is_active_fund:
+                    errs.append(f"同一只主动权益基金「{h.get('name')}」只能有一个进行中的定投计划；请先暂停/删除重复计划")
+                else:
+                    errs.append(f"同一指数 {ic} 只能有一个进行中的定投计划；请先暂停/删除重复计划")
                 continue
-            seen_active_idx.add(ic)
-        h["index_code"] = ic
+            seen_active_keys.add(active_key)
+        if not is_active_fund:
+            h["index_code"] = ic
         source = item.get("source") if item.get("source") in ("ammo", "external") else "external"
         ammo_id = item.get("ammo_holding_id") or None
         if ammo_id:
@@ -2145,14 +2281,45 @@ def _clean_plans(raw_items: list, holdings: list[dict]) -> tuple[list[dict], lis
             if ah is None or ah.get("bucket") != "ammo_cash":
                 ammo_id = None
         exec_mode = "legacy" if str(item.get("exec_mode") or "") == "legacy" else "custom"
+        if is_active_fund and exec_mode == "legacy":
+            errs.append(f"主动权益基金只能设自定义定投：{h.get('name')}")
+            continue
         custom_freq = ""
         custom_amount = 0.0
+        custom_weekday = 0
+        custom_monthday = 0
         if exec_mode == "custom":
             raw_freq = str(item.get("custom_freq") or "weekly").strip()
+            if raw_freq == "biweekly":
+                raw_freq = "weekly"   # 旧备份兼容：不再支持每两周，落盘为每周
             if raw_freq not in CUSTOM_FREQS:
-                errs.append(f"定投计划周期无效：{h.get('name')}（只能选每周、每两周或每月）")
+                errs.append(f"定投计划周期无效：{h.get('name')}（只能选每日、每周或每月）")
                 raw_freq = "weekly"
             custom_freq = raw_freq
+            if custom_freq == "weekly":
+                raw_wd = item.get("custom_weekday")
+                if raw_wd is None or (isinstance(raw_wd, str) and not raw_wd.strip()):
+                    custom_weekday = CUSTOM_WEEKDAY_DEFAULT
+                else:
+                    try:
+                        custom_weekday = int(raw_wd)
+                    except (TypeError, ValueError):
+                        custom_weekday = 0
+                    if not 1 <= custom_weekday <= 7:
+                        errs.append(f"定投计划每周几无效：{h.get('name')}（需为 1–7，周一到周日）")
+                        custom_weekday = CUSTOM_WEEKDAY_DEFAULT
+            elif custom_freq == "monthly":
+                raw_md = item.get("custom_monthday")
+                if raw_md is None or (isinstance(raw_md, str) and not raw_md.strip()):
+                    custom_monthday = CUSTOM_MONTHDAY_DEFAULT
+                else:
+                    try:
+                        custom_monthday = int(raw_md)
+                    except (TypeError, ValueError):
+                        custom_monthday = 0
+                    if not 1 <= custom_monthday <= 31:
+                        errs.append(f"定投计划每月几号无效：{h.get('name')}（需为 1–31）")
+                        custom_monthday = CUSTOM_MONTHDAY_DEFAULT
             raw_amount = item.get("custom_amount")
             if raw_amount is None or (isinstance(raw_amount, str) and not raw_amount.strip()):
                 custom_amount = 0.0  # 旧计划/只建计划未设置金额：只展示参考值，不自动买
@@ -2184,6 +2351,8 @@ def _clean_plans(raw_items: list, holdings: list[dict]) -> tuple[list[dict], lis
             "note": str(item.get("note") or "")[:200],
             "exec_mode": exec_mode,
             "custom_freq": custom_freq,
+            "custom_weekday": custom_weekday,
+            "custom_monthday": custom_monthday,
             "custom_amount": custom_amount,
         })
     return out, errs
@@ -2285,7 +2454,9 @@ def merge_editable(existing: dict, payload: dict) -> tuple[dict, list[str]]:
                     "source": "external", "ammo_holding_id": None, "active": True,
                     "start_asof": str(payload.get("auto_plan_asof") or "")[:10],
                     "created_at": now_iso(), "note": "",
-                    "exec_mode": "custom", "custom_freq": "weekly", "custom_amount": 0.0,
+                    "exec_mode": "custom", "custom_freq": "weekly",
+                    "custom_weekday": CUSTOM_WEEKDAY_DEFAULT,
+                    "custom_monthday": 0, "custom_amount": 0.0,
                 })
     st["updated_at"] = now_iso()
     return st, errs

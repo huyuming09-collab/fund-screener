@@ -319,9 +319,10 @@ def sync_state(force_nav: bool = False) -> dict:
             q = quotes.get(str(h.get("code") or ""))
             if q and (not h.get("name") or h.get("name") == h.get("code")):
                 h["name"] = q.get("name") or h.get("name")
-        state, events = pa.process_week(state, market, quotes)
+        today = _dt.date.today().isoformat()
+        state, events = pa.process_week(state, market, quotes, today=today)
         save_state(state)
-        view = pa.build_view(state, market, quotes)
+        view = pa.build_view(state, market, quotes, today=today)
         _decorate_view(view, market, nav_errors)
         for ev in events:
             print(f"[portfolio] {ev}", flush=True)
@@ -334,7 +335,7 @@ def get_state_view() -> dict:
         state = _fix_state(load_state())
         market = get_market()
         quotes, nav_errors = ensure_quotes(state, force=False, fetch=False)
-        view = pa.build_view(state, market, quotes)
+        view = pa.build_view(state, market, quotes, today=_dt.date.today().isoformat())
         _decorate_view(view, market, nav_errors)
         return {"ok": True, "state": state, "view": view, "events": []}
 
@@ -361,7 +362,7 @@ def handle_sell_confirm(payload: dict) -> dict:
         events = [f"已记录卖出：{trade.get('description')} {trade.get('amount', 0):.2f} 元（回款入弹药·债券基金）"]
         state["last_events"] = {"at": now_iso(), "asof": market.get("asof"), "items": events}
         save_state(state)
-        view = pa.build_view(state, market, quotes)
+        view = pa.build_view(state, market, quotes, today=_dt.date.today().isoformat())
         _decorate_view(view, market, nav_errors)
         print(f"[portfolio] {events[0]}", flush=True)
         return {"ok": True, "state": state, "view": view, "events": events, "trade": trade}
@@ -379,7 +380,7 @@ def handle_undo(payload: dict) -> dict:
         events = [f"已撤销交易：{trade.get('description')}（{trade.get('amount', 0):.2f} 元）"]
         state["last_events"] = {"at": now_iso(), "asof": market.get("asof"), "items": events}
         save_state(state)
-        view = pa.build_view(state, market, quotes)
+        view = pa.build_view(state, market, quotes, today=_dt.date.today().isoformat())
         _decorate_view(view, market, nav_errors)
         return {"ok": True, "state": state, "view": view, "events": events, "trade": trade}
 

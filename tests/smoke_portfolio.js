@@ -50,7 +50,7 @@ const marker = "  if (document.readyState === 'loading')";
 const at = source.lastIndexOf(marker);
 assert.ok(at > 0, '找不到前端启动标记');
 const instrumented = source.slice(0, at)
-  + '  globalThis.__pf = { S: S, UI: UI, render: render, renderRecs: renderRecs, renderHoldings: renderHoldings, quickEditPatch: quickEditPatch, openBatchPlanSetup: openBatchPlanSetup, saveBatchPlanFromModal: saveBatchPlanFromModal };\n})();\n';
+  + '  globalThis.__pf = { S: S, UI: UI, render: render, renderRecs: renderRecs, renderHoldings: renderHoldings, quickEditPatch: quickEditPatch, openBatchPlanSetup: openBatchPlanSetup, saveBatchPlanFromModal: saveBatchPlanFromModal, scheduleFieldsHtml: scheduleFieldsHtml, recommendedPlanCandidates: recommendedPlanCandidates, openRecommendedPlanSetup: openRecommendedPlanSetup };\n})();\n';
 
 const ctx = vm.createContext(global);
 vm.runInContext(instrumented, ctx, { filename: 'portfolio.js' });
@@ -138,7 +138,7 @@ pf.render();
 
 const signals = htmlOf('secSignals');
 chk('本周动作只列动作项并折叠其余', signals.includes('week-actions') && signals.includes('do-item') && signals.includes('查看其余'));
-chk('本周动作有买入合计与说明折叠', signals.includes('act-total') && signals.includes('本周参考买入') && signals.includes('只列需要动作的指数'));
+chk('本周动作有买入合计与说明折叠', signals.includes('act-total') && signals.includes('本周推荐买入') && signals.includes('只列需要动作的指数'));
 chk('本周动作提示自动记账只写模拟持仓', signals.includes('自动记账只写本页模拟持仓'));
 
 const plans = htmlOf('secPlans');
@@ -239,9 +239,29 @@ chk('自定义计划显示实际金额、周期、待净值状态和参考金额
   && cuPlans.includes('参考：1 份 · ¥120')
   && cuPlans.includes('实际买入按每只计划自己设置的周期和每期金额自动记账'));
 chk('定投计划提供修改入口', cuPlans.includes('data-action="plan-edit"') && cuPlans.includes('>修改</button>'));
-chk('计划弹窗包含周期与金额字段',
-  source.includes('id="pl_freq"') && source.includes('id="pl_amount"')
+chk('计划弹窗包含每日/每周几/每月几号周期与金额字段',
+  source.includes('function scheduleFieldsHtml') && source.includes("['daily', '每日']")
+  && source.includes('每周几定投') && source.includes('每月几号定投')
   && source.includes('每期定投金额（元）') && source.includes("exec_mode: 'custom'"));
+const dailyFields = pf.scheduleFieldsHtml('pl', 'daily', 5, 1);
+const weeklyFields = pf.scheduleFieldsHtml('pl', 'weekly', 4, 15);
+const monthlyFields = pf.scheduleFieldsHtml('pl', 'monthly', 4, 15);
+chk('周期控件含每日/每周选周几/每月选几号',
+  dailyFields.includes('value="daily" selected') && dailyFields.includes('每日')
+  && weeklyFields.includes('value="weekly" selected') && weeklyFields.includes('value="4" selected') && weeklyFields.includes('周四')
+  && monthlyFields.includes('value="monthly" selected') && monthlyFields.includes('value="15"'));
+renderFixture('main');
+const recCands = pf.recommendedPlanCandidates();
+chk('按推荐一键设置只列可投的指数基金并带推荐金额',
+  recCands.length === 1 && recCands[0].code === 'IDX10' && recCands[0].holding_id === 'h4'
+  && recCands[0].amount === 350 && recCands[0].plan_id === 'p2');
+pf.openRecommendedPlanSetup();
+const recModal = htmlOf('modalBody');
+chk('按推荐一键设置弹窗有勾选、逐只可改金额和统一周期字段',
+  recModal.includes('按推荐一键设定投') && recModal.includes('id="recPlanList"')
+  && recModal.includes('class="rec-pick"') && recModal.includes('class="rec-amount"')
+  && recModal.includes('id="rec_freq"') && recModal.includes('id="rec_weekday"'));
+pf.UI.modal = null;
 
 // 7) 未设置自定义定投：本周页先提示，计划表可直接统一设置或逐只设置
 renderFixture('unsetup');
@@ -281,9 +301,10 @@ chk('本周页把 SQ40 参考信号放在实际定投之后',
   await pf.saveBatchPlanFromModal();
   global.document.querySelectorAll = oldAll;
   const patched = saved && saved.plans.find(function (p) { return p.id === 'p12'; });
-  chk('统一设置只改未配置计划，周期金额与新起始周正确',
+  const startDate = (pf.S.view.data && pf.S.view.data.today) || pf.S.view.data.asof;
+  chk('统一设置只改未配置计划，周期金额与新起始日正确',
     !!patched && patched.exec_mode === 'custom' && patched.custom_freq === 'monthly'
-    && patched.custom_amount === 300 && patched.start_asof === pf.S.view.data.asof
+    && patched.custom_monthday === 1 && patched.custom_amount === 300 && patched.start_asof === startDate
     && !!saved.plans.find(function (p) { return p.id === 'p11' && p.custom_amount === 500; })
     && !saved.plans.find(function (p) { return p.id === 'p1' && p.exec_mode === 'custom'; }));
   chk('统一设置保存成功后关闭弹窗', pf.UI.modal === null && !htmlOf('modalBody'));
